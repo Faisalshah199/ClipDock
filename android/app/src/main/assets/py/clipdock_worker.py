@@ -108,7 +108,7 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
 def _base_ydl_opts(
     platform: str = "generic",
     extra_extractor_args: Optional[dict[str, Any]] = None,
-    force_ipv4: bool = True,
+    force_ipv4: bool = False,
 ) -> dict[str, Any]:
     ex_args: dict[str, Any] = {
         "youtube": {"skip": ["hls", "translated_subs"]},
@@ -122,15 +122,21 @@ def _base_ydl_opts(
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
+        "continuedl": True,
         "check_formats": False,
         "updatetime": False,
-        "buffersize": 16384,
-        "socket_timeout": 15,
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
+        "buffersize": 65536,
+        "socket_timeout": 20,
+        "retries": 10,
+        "fragment_retries": 10,
+        "extractor_retries": 5,
+        "file_access_retries": 3,
+        "retry_sleep_functions": {
+            "http": lambda n: min(1.0 + n * 1.2, 6.0),
+            "fragment": lambda n: min(1.0 + n * 1.2, 6.0),
+            "extractor": lambda n: min(1.0 + n * 1.0, 5.0),
+        },
         "concurrent_fragment_downloads": 8,
-        "http_chunk_size": 10 * 1024 * 1024,
         "extractor_args": ex_args,
     }
     if force_ipv4:
@@ -569,6 +575,7 @@ def _handle_download(req: dict[str, Any]) -> None:
             th = str(meta_obj.get("thumbnail") or "").strip()
             up = str(meta_obj.get("uploader") or meta_obj.get("channel") or "").strip()
             dur = float(meta_obj.get("duration") or 0.0)
+            est_size = meta_obj.get("filesize") or meta_obj.get("filesize_approx") or 0
             if t or th:
                 meta_emitted[0] = True
                 emit({
@@ -578,6 +585,7 @@ def _handle_download(req: dict[str, Any]) -> None:
                     "uploader": up,
                     "thumbnail": th,
                     "duration": dur,
+                    "total_bytes": int(est_size) if est_size else None,
                 })
 
         def progress_hook(d: dict[str, Any]) -> None:
@@ -621,7 +629,7 @@ def _handle_download(req: dict[str, Any]) -> None:
             remote_trim: bool,
             allow_aria2c: bool,
             extra_ex_args: Optional[dict[str, Any]] = None,
-            force_ipv4: bool = True,
+            force_ipv4: bool = False,
         ) -> dict[str, Any]:
             opts = _base_ydl_opts(platform, extra_ex_args, force_ipv4=force_ipv4)
             opts["outtmpl"] = str(work_dir / "source.%(ext)s")
@@ -656,7 +664,7 @@ def _handle_download(req: dict[str, Any]) -> None:
                 and platform not in no_aria_platforms
                 and not _is_tiktok_url(url, platform)
             ):
-                args = ["-x", "16", "-s", "16", "-j", "16", "-k", "1M", "--file-allocation=none", "--max-tries=3", "--retry-wait=1"]
+                args = ["-x", "16", "-s", "16", "-j", "16", "-k", "1M", "--file-allocation=none", "--continue=true", "--max-tries=5", "--retry-wait=2"]
                 if CA_CERT and os.path.exists(CA_CERT):
                     args.insert(0, f"--ca-certificate={CA_CERT}")
                 opts["external_downloader"] = {"default": ARIA2C_BIN}
@@ -689,7 +697,15 @@ def _handle_download(req: dict[str, Any]) -> None:
 
         info: Optional[dict[str, Any]] = None
         applied_remote_trim = has_remote_trim
-        primary_opts = build_opts(fallback=False, remote_trim=applied_remote_trim, allow_aria2c=use_aria2c, force_ipv4=True)
+        primary_opts = build_opts(fallback=False, remote_trim=applied_remote_trim, allow_aria2c=use_aria2c, force_ipv4=False)
+
+        def _is_transient_net_err(exc: Exception) -> bool:
+            low = str(exc).lower()
+            return any(k in low for k in (
+                "errno 7", "no address associated", "temporary failure",
+                "timed out", "timeout", "connection reset", "errno 103",
+                "errno 104", "broken pipe", "ssl", "handshake", "transporterror",
+            ))
 
         try:
             with yt_dlp.YoutubeDL(primary_opts) as ydl:
@@ -702,30 +718,47 @@ def _handle_download(req: dict[str, Any]) -> None:
                 raise JobCancelled()
             with _CACHE_LOCK:
                 _INFO_CACHE.pop(url, None)
-            for leftover in work_dir.iterdir():
-                try:
-                    leftover.unlink()
-                except Exception:
-                    pass
-            applied_remote_trim = False
 
-            # Retry chain: TikTok rotates regional mobile API hostnames; others retry direct fallback (both IPv4 & dual-stack)
-            retry_configs: list[tuple[Optional[dict[str, Any]], bool]] = []
-            if _is_tiktok_url(url, platform):
-                for tk in TIKTOK_FALLBACK_ARGS:
-                    retry_configs.append((tk, True))
-            retry_configs.append((None, False))
-
-            last_retry_err: Exception = first_err
-            for extra_ex, use_v4 in retry_configs:
-                if _CANCEL_FLAGS.get(job_id):
-                    raise JobCancelled()
+            transient_first = _is_transient_net_err(first_err)
+            if not transient_first:
                 for leftover in work_dir.iterdir():
                     try:
                         leftover.unlink()
                     except Exception:
                         pass
-                retry_opts = build_opts(fallback=True, remote_trim=False, allow_aria2c=False, extra_ex_args=extra_ex, force_ipv4=use_v4)
+            applied_remote_trim = False
+
+            # Retry chain: preserve .part files on transient network blips; rotate IPv4/dual-stack & TikTok hosts
+            retry_configs: list[tuple[Optional[dict[str, Any]], bool, bool]] = []
+            if transient_first:
+                # 1st retry: keep exact format selector & .part file on IPv4 after brief backoff
+                retry_configs.append((None, True, False))
+            if _is_tiktok_url(url, platform):
+                for tk in TIKTOK_FALLBACK_ARGS:
+                    retry_configs.append((tk, False, True))
+                    retry_configs.append((tk, True, True))
+            retry_configs.append((None, True, True))
+            retry_configs.append((None, False, True))
+
+            last_retry_err: Exception = first_err
+            for extra_ex, use_v4, use_fallback_fmt in retry_configs:
+                if _CANCEL_FLAGS.get(job_id):
+                    raise JobCancelled()
+                if use_fallback_fmt:
+                    for leftover in work_dir.iterdir():
+                        try:
+                            leftover.unlink()
+                        except Exception:
+                            pass
+                else:
+                    time.sleep(2.0)
+                retry_opts = build_opts(
+                    fallback=use_fallback_fmt,
+                    remote_trim=False,
+                    allow_aria2c=False,
+                    extra_ex_args=extra_ex,
+                    force_ipv4=use_v4,
+                )
                 try:
                     with yt_dlp.YoutubeDL(retry_opts) as ydl:
                         info = ydl.extract_info(url, download=True)

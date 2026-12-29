@@ -2140,3 +2140,193 @@ body {
   opacity: 0.75;
 }
 
+/* ==========================================================================
+   v3.2 — Enhanced Visual Polish, Rich Transfer Telemetry & Telegram Guide
+   ========================================================================== */
+.queue-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+  flex-wrap: wrap;
+}
+
+.queue-stats-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.78rem;
+  padding: 0.56rem 0.82rem;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 0.76rem;
+  color: var(--ink-secondary);
+}
+
+.job-card {
+  position: relative;
+  border-radius: 16px;
+  border-left: 3.5px solid var(--line-strong);
+  transition: border-color 0.2s var(--ease), box-shadow 0.2s var(--ease), transform 0.16s var(--ease);
+}
+
+.job-card.is-active {
+  border-left-color: var(--accent);
+  box-shadow: var(--shadow-md);
+}
+
+.job-card.is-done {
+  border-left-color: var(--ok);
+}
+
+.job-card.is-paused {
+  border-left-color: var(--warn);
+}
+
+.job-card.is-error {
+  border-left-color: var(--danger);
+}
+
+.job-thumb {
+  position: relative;
+  width: 96px;
+  border-radius: 10px;
+}
+
+.job-thumb-dur {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 0.08rem 0.32rem;
+  border-radius: 5px;
+  background: hsla(0, 0%, 6%, 0.82);
+  color: #fff;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1.25;
+  pointer-events: none;
+}
+
+.job-badge-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  flex-shrink: 0;
+}
+
+.job-telemetry-row {
+  display: flex;
+  align-items: center;
+  gap: 0.38rem;
+  flex-wrap: wrap;
+  margin-top: 0.12rem;
+}
+
+.job-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  padding: 0.14rem 0.46rem;
+  border-radius: 6px;
+  background: var(--well);
+  color: var(--ink-secondary);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.job-speed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid hsla(14, 86%, 50%, 0.22);
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.job-eta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.46rem;
+  border-radius: 6px;
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  color: var(--ink-muted);
+  font-size: 0.69rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.progress-track {
+  height: 8px;
+}
+
+.progress-fill.is-active {
+  background: linear-gradient(90deg, var(--accent), hsl(28, 92%, 54%), var(--accent));
+  background-size: 200% 100%;
+  animation: progressShimmer 1.8s linear infinite;
+}
+
+@keyframes progressShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.tg-help-drawer {
+  padding: 0.58rem 0.76rem;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--line);
+}
+
+.tg-help-body {
+  margin-top: 0.58rem;
+  font-size: 0.76rem;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tg-help-body p {
+  margin: 0;
+}
+
+.tg-help-body ol {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.26rem;
+}
+
+.tg-help-body code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+}
+
+@media (max-width: 768px) {
+  .job-card {
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 0.68rem;
+    padding: 0.72rem 0.78rem;
+  }
+
+  .job-thumb {
+    width: 78px;
+  }
+}
+
+

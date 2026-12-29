@@ -40,6 +40,7 @@
   };
 
   const QUICK_PRESETS = {
+    mp4_480: { label: "Quick Save 480p", mode: "video", quality: "480", container: "mp4" },
     mp4_720: { label: "Quick Save 720p", mode: "video", quality: "720", container: "mp4" },
     mp4_1080: { label: "Quick Save 1080p", mode: "video", quality: "1080", container: "mp4" },
     mp4_best: { label: "Quick Save Best", mode: "video", quality: "best", container: "mp4" },
@@ -202,6 +203,10 @@
     fullQueueList: $("fullQueueList"),
     queueEmptyState: $("queueEmptyState"),
     clearFinishedJobsBtn: $("clearFinishedJobsBtn"),
+    retryFailedJobsBtn: $("retryFailedJobsBtn"),
+    queueStatsBar: $("queueStatsBar"),
+    queueStatsSummary: $("queueStatsSummary"),
+    queueStatsSpeed: $("queueStatsSpeed"),
 
     // Vault
     vaultStoragePill: $("vaultStoragePill"),
@@ -786,7 +791,7 @@
       if (dom.appVerLabel && data.app_version) {
         dom.appVerLabel.textContent = `v${data.app_version}`;
       }
-      dom.footerVersion.textContent = `v${data.app_version || "3.1.0"} · yt-dlp ${data.yt_dlp_version} · ${data.aria2c_available ? "aria2c 16× · " : ""}ffmpeg ${data.ffmpeg_available ? "ready" : "missing"}`;
+      dom.footerVersion.textContent = `v${data.app_version || "3.2.0"} · yt-dlp ${data.yt_dlp_version} · ${data.aria2c_available ? "aria2c 16× · " : ""}ffmpeg ${data.ffmpeg_available ? "ready" : "missing"}`;
 
       const apkLink = document.getElementById("apkDownloadLink");
       if (apkLink) {
@@ -1454,30 +1459,65 @@
     const isFileJob = job.mode === "file";
     const safeTitle = cleanDisplayTitle(job.title, cleanDisplayTitle(job.filename, isFileJob ? "File Download" : "Media Download"));
 
-    const fillClass = isDone ? "done" : isPaused ? "paused" : isErr ? "error" : "";
+    const cardStateClass = isActive ? "is-active" : isDone ? "is-done" : isPaused ? "is-paused" : isErr ? "is-error" : "";
+    const fillClass = isDone ? "done" : isPaused ? "paused" : isErr ? "error" : isActive ? "is-active" : "";
     const stageClass = isDone ? "ok" : isErr ? "err" : "";
     const pct = Math.min(100, Math.max(0, job.progress || 0));
 
     const badgeExt = cleanDisplayTitle(job.container, isFileJob ? "FILE" : "MP4").toUpperCase();
-    const badges = [
-      `<span class="tag mono">${escapeHtml(badgeExt)}</span>`,
-    ];
+    const badges = [];
+    if (!isFileJob && job.quality && /^\d+$/.test(String(job.quality))) {
+      badges.push(`<span class="tag mono">${escapeHtml(job.quality)}p</span>`);
+    }
+    badges.push(`<span class="tag mono">${escapeHtml(badgeExt)}</span>`);
     if (job.trim_range && job.trim_range.length === 2) {
       badges.push(`<span class="tag mono">${formatTime(job.trim_range[0])}–${formatTime(job.trim_range[1])}</span>`);
     }
 
+    // Rich Telemetry Pills: Downloaded / Total Size, Live Speed, ETA, Duration
+    const dlBytes = Number(job.downloaded_bytes || 0);
+    const totBytes = Number(job.total_bytes || job.filesize || 0);
+    const telemetryPills = [];
+
+    if (isDone) {
+      if (totBytes > 0) telemetryPills.push(`<span class="job-stat-pill mono">Size: ${formatBytes(totBytes)}</span>`);
+      if (job.duration && job.duration > 0 && !isFileJob) {
+        telemetryPills.push(`<span class="job-stat-pill mono">${formatTime(job.duration)}</span>`);
+      }
+      if (job.platform_label) {
+        telemetryPills.push(`<span class="job-eta-pill">${escapeHtml(job.platform_label)}</span>`);
+      }
+    } else if (isActive || isPaused) {
+      if (dlBytes > 0 && totBytes > 0) {
+        telemetryPills.push(`<span class="job-stat-pill mono">${formatBytes(dlBytes)} / ${formatBytes(totBytes)}</span>`);
+      } else if (dlBytes > 0) {
+        telemetryPills.push(`<span class="job-stat-pill mono">${formatBytes(dlBytes)} downloaded</span>`);
+      } else if (totBytes > 0) {
+        telemetryPills.push(`<span class="job-stat-pill mono">Total: ${formatBytes(totBytes)}</span>`);
+      }
+      if (isActive && job.speed_text) {
+        telemetryPills.push(`<span class="job-speed-pill mono">${escapeHtml(job.speed_text)}</span>`);
+      }
+      if (isActive && job.eta_seconds != null && job.eta_seconds > 0) {
+        telemetryPills.push(`<span class="job-eta-pill mono">ETA ${formatTime(job.eta_seconds)}</span>`);
+      }
+    } else if (dlBytes > 0 || totBytes > 0) {
+      const szText = dlBytes > 0 && totBytes > 0 ? `${formatBytes(dlBytes)} / ${formatBytes(totBytes)}` : formatBytes(totBytes || dlBytes);
+      telemetryPills.push(`<span class="job-stat-pill mono">${szText}</span>`);
+    }
+
     const metaParts = [`<span class="job-stage ${stageClass}">${escapeHtml(job.stage_label)}</span>`];
-    if (isActive && job.speed_text) metaParts.push(`<span class="mono">${escapeHtml(job.speed_text)}</span>`);
-    if (isActive && job.eta_seconds != null && job.eta_seconds > 0) metaParts.push(`<span class="mono">ETA ${formatTime(job.eta_seconds)}</span>`);
-    if (isDone && job.filesize) metaParts.push(`<span class="mono">${formatBytes(job.filesize)}</span>`);
     if (job.error) metaParts.push(`<span class="job-stage err">${escapeHtml(job.error)}</span>`);
 
     const platKey = isFileJob ? "file" : (job.platform || "generic");
     const placeholderLabel = isFileJob ? badgeExt : (job.platform_label || badgeExt).slice(0, 8);
     const placeholderHtml = buildThumbPlaceholder(platKey, placeholderLabel, false);
+    const durChip = (!isFileJob && job.duration && job.duration > 0)
+      ? `<span class="job-thumb-dur mono">${formatTime(job.duration)}</span>`
+      : "";
     const thumbHtml = job.thumbnail
-      ? `<img src="${escapeHtml(job.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';" />${placeholderHtml.replace('class="job-thumb-placeholder"', 'class="job-thumb-placeholder" style="display:none"')}`
-      : placeholderHtml;
+      ? `<img src="${escapeHtml(job.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';" />${placeholderHtml.replace('class="job-thumb-placeholder"', 'class="job-thumb-placeholder" style="display:none"')}${durChip}`
+      : `${placeholderHtml}${durChip}`;
 
     let actionsHtml = "";
     if (isActive) {
@@ -1510,12 +1550,12 @@
     }
 
     return `
-      <article class="job-card" data-job-id="${job.job_id}">
+      <article class="job-card ${cardStateClass}" data-job-id="${job.job_id}">
         <div class="job-thumb">${thumbHtml}</div>
         <div class="job-main">
           <div class="job-top-line">
             <h3 class="job-title" title="${escapeHtml(safeTitle)}">${escapeHtml(safeTitle)}</h3>
-            ${badges.join("")}
+            <div class="job-badge-row">${badges.join("")}</div>
           </div>
           <div class="job-progress-row">
             <div class="progress-track">
@@ -1524,6 +1564,7 @@
             <span class="mono muted-text">${Math.round(pct)}%</span>
             ${isActive ? buildSparklineSvg(job.speed_history) : ""}
           </div>
+          ${telemetryPills.length ? `<div class="job-telemetry-row">${telemetryPills.join("")}</div>` : ""}
           <div class="job-meta-line">${metaParts.join("")}</div>
         </div>
         <div class="job-actions">${actionsHtml}</div>
@@ -1532,9 +1573,12 @@
   }
 
   function renderQueues() {
-    const activeCount = state.jobs.filter((j) =>
+    const activeJobs = state.jobs.filter((j) =>
       ["queued", "inspecting", "downloading", "processing", "paused"].includes(j.status)
-    ).length;
+    );
+    const activeCount = activeJobs.length;
+    const failedCount = state.jobs.filter((j) => j.status === "failed").length;
+    const doneCount = state.jobs.filter((j) => j.status === "completed").length;
 
     const badgeVal = String(activeCount || state.jobs.length);
     dom.queueCountBadge.textContent = badgeVal;
@@ -1542,6 +1586,32 @@
     if (dom.mobileQueueBadge) {
       dom.mobileQueueBadge.textContent = badgeVal;
       dom.mobileQueueBadge.classList.toggle("hidden", state.jobs.length === 0);
+    }
+
+    if (dom.retryFailedJobsBtn) {
+      dom.retryFailedJobsBtn.classList.toggle("hidden", failedCount === 0);
+      if (failedCount > 0) dom.retryFailedJobsBtn.textContent = `Retry Failed (${failedCount})`;
+    }
+
+    if (dom.queueStatsBar && dom.queueStatsSummary && dom.queueStatsSpeed) {
+      if (state.jobs.length > 0) {
+        dom.queueStatsBar.classList.remove("hidden");
+        const parts = [];
+        if (activeCount > 0) parts.push(`${activeCount} active`);
+        if (doneCount > 0) parts.push(`${doneCount} saved`);
+        if (failedCount > 0) parts.push(`${failedCount} failed`);
+        dom.queueStatsSummary.textContent = parts.join(" · ") || `${state.jobs.length} transfers`;
+
+        const activeSpeeds = activeJobs.map((j) => j.speed_text).filter(Boolean);
+        if (activeSpeeds.length > 0) {
+          dom.queueStatsSpeed.textContent = activeSpeeds.length === 1 ? activeSpeeds[0] : `${activeSpeeds.length} streams live`;
+          dom.queueStatsSpeed.classList.remove("hidden");
+        } else {
+          dom.queueStatsSpeed.classList.add("hidden");
+        }
+      } else {
+        dom.queueStatsBar.classList.add("hidden");
+      }
     }
 
     // Compact live dock on Capture tab (shows up to 3 most recent transfers)
@@ -2144,7 +2214,7 @@
         dom.installAppUpdateBtn.classList.remove("hidden");
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.1.0"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.0"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2158,7 +2228,32 @@
   async function installAppUpdate() {
     if (!state.pendingUpdate?.apk_url) return;
     dom.installAppUpdateBtn.disabled = true;
-    dom.installAppUpdateBtn.textContent = "Downloading & Verifying…";
+    dom.installAppUpdateBtn.textContent = "Preparing update…";
+    let pollTimer = null;
+    const stopPoll = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+    pollTimer = setInterval(async () => {
+      try {
+        const pr = await fetch("/api/app-update/progress");
+        if (!pr.ok) return;
+        const p = await pr.json();
+        if (p.active) {
+          if (p.total_bytes > 0 && p.downloaded_bytes > 0) {
+            const pctStr = `${Math.round(p.percent || 0)}%`;
+            const szStr = `${formatBytes(p.downloaded_bytes)} / ${formatBytes(p.total_bytes)}`;
+            dom.installAppUpdateBtn.textContent = `Downloading ${pctStr}…`;
+            dom.appUpdateMsg.textContent = `${p.stage || "Downloading"} · ${pctStr} (${szStr})`;
+          } else if (p.stage) {
+            dom.installAppUpdateBtn.textContent = p.stage;
+          }
+        }
+      } catch {}
+    }, 500);
+
     try {
       const res = await fetch("/api/app-update/install", {
         method: "POST",
@@ -2176,6 +2271,7 @@
       toast(err.message || "Update install failed.", "err");
       dom.appUpdateMsg.textContent = err.message || "Update install failed.";
     } finally {
+      stopPoll();
       dom.installAppUpdateBtn.disabled = false;
       dom.installAppUpdateBtn.textContent = "Download & Install Update";
     }
@@ -2502,6 +2598,28 @@
       await Promise.all(doneJobs.map((j) => fetch(`/api/jobs/${j.job_id}`, { method: "DELETE" })));
       toast("Cleared finished transfers");
     });
+
+    if (dom.retryFailedJobsBtn) {
+      dom.retryFailedJobsBtn.addEventListener("click", async () => {
+        const failed = state.jobs.filter((j) => j.status === "failed");
+        if (!failed.length) return;
+        dom.retryFailedJobsBtn.disabled = true;
+        let count = 0;
+        for (const j of failed) {
+          try {
+            const res = await fetch(`/api/jobs/${j.job_id}/retry`, { method: "POST" });
+            if (res.ok) {
+              const nj = await res.json();
+              upsertJob(nj);
+              await fetch(`/api/jobs/${j.job_id}`, { method: "DELETE" }).catch(() => {});
+              count++;
+            }
+          } catch {}
+        }
+        dom.retryFailedJobsBtn.disabled = false;
+        if (count > 0) toast(`Retrying ${count} failed transfer${count > 1 ? "s" : ""}`, "ok");
+      });
+    }
 
     // Vault filter, search, sort & card actions
     document.querySelectorAll(".filter-pills .mini-pill").forEach((pill) => {

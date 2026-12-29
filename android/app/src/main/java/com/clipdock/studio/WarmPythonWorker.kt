@@ -23,7 +23,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.1.0"
+        private const val WORKER_ASSET_STAMP = "3.2.0"
     }
 
     private data class PendingCall(
@@ -66,6 +66,17 @@ class WarmPythonWorker(private val context: Context) {
 
     @Volatile
     private var shuttingDown = false
+
+    /** Restart the warm Python process (e.g. after Android network switch / DNS Errno 7) when idle. */
+    fun restartIfIdle(): Boolean {
+        if (shuttingDown || pending.isNotEmpty()) return false
+        synchronized(startLock) {
+            if (pending.isNotEmpty()) return false
+            stopProcessLocked()
+            lastFailedBootMs = 0L
+        }
+        return ensureStarted(waitTimeoutMs = 10_000L)
+    }
 
     fun ensureStarted(waitTimeoutMs: Long = 12_000L): Boolean {
         if (shuttingDown) return false

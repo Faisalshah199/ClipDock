@@ -167,6 +167,34 @@ class AppUpdater(private val context: Context) {
             .put("can_install_apks", canInstallPackages())
     }
 
+    @Volatile private var dlActive: Boolean = false
+    @Volatile private var dlBytes: Long = 0L
+    @Volatile private var dlTotal: Long = 0L
+    @Volatile private var dlStage: String = "Idle"
+
+    fun getDownloadProgressJson(): JSONObject {
+        val pct = if (dlTotal > 0L) ((dlBytes.toDouble() / dlTotal) * 100.0).coerceIn(0.0, 100.0) else 0.0
+        return JSONObject()
+            .put("active", dlActive)
+            .put("downloaded_bytes", dlBytes)
+            .put("total_bytes", dlTotal)
+            .put("percent", kotlin.math.round(pct * 10.0) / 10.0)
+            .put("stage", dlStage)
+    }
+
+    private fun computeFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun downloadVerifyAndInstall(apkUrl: String, expectedSha256: String?): JSONObject {
         if (!apkUrl.startsWith("https://")) {
             throw IllegalArgumentException("Update APK URL must use HTTPS.")
@@ -178,47 +206,95 @@ class AppUpdater(private val context: Context) {
             throw IllegalArgumentException("Updates can only be downloaded from official GitHub Releases.")
         }
 
+        // Check Android "Install unknown apps" permission BEFORE downloading 104 MB!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(settingsIntent)
+            return JSONObject()
+                .put("status", "permission_required")
+                .put("message", "Allow 'Install unknown apps' for ClipDock, then tap Download & Install Update again.")
+        }
+
         updatesDir.mkdirs()
-        updatesDir.listFiles()?.forEach { it.delete() }
         val target = File(updatesDir, "ClipDock-update.apk")
+        val exp = expectedSha256?.trim()?.lowercase() ?: ""
 
-        val conn = (cleanUrl.openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 15_000
-            readTimeout = 60_000
-            setRequestProperty("User-Agent", "ClipDock/${currentVersionName()}")
-        }
-        if (conn.responseCode !in 200..299) {
-            throw IllegalStateException("Failed to download update APK (HTTP ${conn.responseCode}).")
-        }
-
-        val digest = MessageDigest.getInstance("SHA-256")
-        conn.inputStream.use { input ->
-            target.outputStream().use { out ->
-                val buf = ByteArray(65536)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    digest.update(buf, 0, n)
-                    out.write(buf, 0, n)
+        // Reuse already-downloaded & SHA-verified cached APK if it matches!
+        if (exp.isNotEmpty() && target.exists() && target.length() > 1_000_000L) {
+            dlActive = true
+            dlStage = "Verifying cached update…"
+            try {
+                val cachedSha = computeFileSha256(target)
+                if (cachedSha == exp) {
+                    verifyApkPackageAndSignature(target)
+                    val launched = launchInstaller(target)
+                    return JSONObject()
+                        .put("status", if (launched) "installing" else "permission_required")
+                        .put("sha256", cachedSha)
+                        .put("size", target.length())
+                        .put("reused_cache", true)
+                        .put("message", if (launched) "Verified cached APK — opening Android installer…" else "Allow 'Install unknown apps' for ClipDock, then tap Update again.")
                 }
+            } catch (_: Exception) {
+            } finally {
+                dlActive = false
             }
         }
 
-        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-        val exp = expectedSha256?.trim()?.lowercase() ?: ""
-        if (exp.isNotEmpty() && actualSha != exp) {
-            target.delete()
-            throw SecurityException("APK SHA-256 integrity check failed. Update aborted.")
-        }
+        updatesDir.listFiles()?.forEach { it.delete() }
+        dlActive = true
+        dlBytes = 0L
+        dlTotal = 0L
+        dlStage = "Connecting to GitHub…"
 
-        verifyApkPackageAndSignature(target)
-        val launched = launchInstaller(target)
-        return JSONObject()
-            .put("status", if (launched) "installing" else "permission_required")
-            .put("sha256", actualSha)
-            .put("size", target.length())
-            .put("message", if (launched) "Opening Android installer..." else "Allow 'Install unknown apps' for ClipDock, then tap Update again.")
+        try {
+            val conn = (cleanUrl.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "ClipDock/${currentVersionName()}")
+            }
+            if (conn.responseCode !in 200..299) {
+                throw IllegalStateException("Failed to download update APK (HTTP ${conn.responseCode}).")
+            }
+
+            dlTotal = conn.contentLengthLong.coerceAtLeast(0L)
+            dlStage = "Downloading update…"
+            val digest = MessageDigest.getInstance("SHA-256")
+            conn.inputStream.use { input ->
+                target.outputStream().use { out ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        digest.update(buf, 0, n)
+                        out.write(buf, 0, n)
+                        dlBytes += n
+                    }
+                }
+            }
+
+            dlStage = "Verifying SHA-256 & signature…"
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (exp.isNotEmpty() && actualSha != exp) {
+                target.delete()
+                throw SecurityException("APK SHA-256 integrity check failed. Update aborted.")
+            }
+
+            verifyApkPackageAndSignature(target)
+            val launched = launchInstaller(target)
+            return JSONObject()
+                .put("status", if (launched) "installing" else "permission_required")
+                .put("sha256", actualSha)
+                .put("size", target.length())
+                .put("message", if (launched) "Opening Android installer…" else "Allow 'Install unknown apps' for ClipDock, then tap Update again.")
+        } finally {
+            dlActive = false
+            dlStage = "Idle"
+        }
     }
 
     private fun verifyApkPackageAndSignature(apkFile: File) {

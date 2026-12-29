@@ -147,6 +147,7 @@
 
           <!-- Instant Quick-Save Presets (Green Hole-style effortless 1-tap control) -->
           <div class="quick-preset-row" role="group" aria-label="Quick download preset">
+            <button type="button" class="preset-chip" data-quick-preset="mp4_480">480p Fast</button>
             <button type="button" class="preset-chip active" data-quick-preset="mp4_720">720p MP4</button>
             <button type="button" class="preset-chip" data-quick-preset="mp4_1080">1080p MP4</button>
             <button type="button" class="preset-chip" data-quick-preset="mp4_best">Best Video</button>
@@ -604,9 +605,17 @@
       <div class="section-header">
         <div>
           <h2 class="section-title">Transfers</h2>
-          <p class="section-subtitle">Multi-connection turbo speed, progress &amp; history.</p>
+          <p class="section-subtitle">Background-safe transfers with live size, speed &amp; resume telemetry.</p>
         </div>
-        <button id="clearFinishedJobsBtn" type="button" class="btn btn-secondary btn-sm">Clear Done</button>
+        <div class="queue-header-actions">
+          <button id="retryFailedJobsBtn" type="button" class="btn btn-secondary btn-sm hidden">Retry Failed</button>
+          <button id="clearFinishedJobsBtn" type="button" class="btn btn-secondary btn-sm">Clear Done</button>
+        </div>
+      </div>
+
+      <div id="queueStatsBar" class="queue-stats-bar hidden">
+        <span id="queueStatsSummary" class="mono"></span>
+        <span id="queueStatsSpeed" class="job-speed-pill mono hidden"></span>
       </div>
 
       <div id="fullQueueList" class="job-list"></div>
@@ -760,7 +769,7 @@
     <div class="player-dialog settings-dialog">
       <div class="player-header">
         <div class="player-title-wrap">
-          <span class="tag tag-solid mono">v3.1</span>
+          <span class="tag tag-solid mono">v3.2</span>
           <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
         </div>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
@@ -776,6 +785,25 @@
             </div>
             <span id="tgStatusBadge" class="tag mono">Not Connected</span>
           </div>
+
+          <details class="tg-help-drawer">
+            <summary class="extras-summary">
+              <span>What are API ID &amp; API Hash? How to get them safely</span>
+              <svg class="chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </summary>
+            <div class="tg-help-body">
+              <p><strong>What they are:</strong> Free official app keys issued by Telegram so ClipDock can connect directly from your phone to Telegram&rsquo;s servers (no middleman server).</p>
+              <ol>
+                <li>Open <strong>my.telegram.org</strong> in your browser and sign in with your Telegram phone number + code sent in Telegram.</li>
+                <li>Tap <strong>API development tools</strong>.</li>
+                <li>Enter any short App title &amp; Short name (e.g. <code>ClipDockPersonal</code>), choose <strong>Android</strong>, and tap <strong>Create application</strong>.</li>
+                <li>Copy your numeric <strong>App api_id</strong> and 32-character <strong>App api_hash</strong> below.</li>
+              </ol>
+              <p><strong>Safety &amp; Risks:</strong> Credentials stay strictly on your phone (<code>0600</code> private storage) and you can revoke access anytime in Telegram &rarr; Settings &rarr; Devices. Never share your API Hash with others, and avoid aggressive bulk scraping (normal personal downloads are fine).</p>
+            </div>
+          </details>
 
           <p id="tgStatusDetail" class="settings-note mono hidden"></p>
 
@@ -830,7 +858,7 @@
               <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
               <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
             </div>
-            <span id="appVerLabel" class="tag mono">v3.1.0</span>
+            <span id="appVerLabel" class="tag mono">v3.2.0</span>
           </div>
 
           <div class="settings-form-grid">
@@ -870,7 +898,7 @@
     <div class="footer-inner">
       <span>ClipDock — Public, non-DRM media &amp; authorized files only. Respect creators &amp; copyright.</span>
       <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
-        <a id="apkDownloadLink" href="/api/download-apk" download="ClipDock-v3.1.apk" class="btn btn-secondary btn-sm hidden">Download Android APK</a>
+        <a id="apkDownloadLink" href="/api/download-apk" download="ClipDock-v3.2.apk" class="btn btn-secondary btn-sm hidden">Download Android APK</a>
         <span class="mono" id="footerVersion">yt-dlp + aria2c + ffmpeg</span>
       </div>
     </div>

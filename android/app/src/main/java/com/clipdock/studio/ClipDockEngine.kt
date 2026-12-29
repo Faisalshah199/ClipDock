@@ -146,6 +146,7 @@ class ClipDockEngine(private val context: Context) {
             }
         }
         activeNativeProcesses.clear()
+        DownloadForegroundService.stop(context)
         warmWorker.shutdown()
         scope.cancel()
     }
@@ -285,8 +286,56 @@ class ClipDockEngine(private val context: Context) {
         }
     }
 
+    @Volatile
+    private var lastFgsSyncMs: Long = 0L
+
+    @Volatile
+    private var fgsActive: Boolean = false
+
     private fun emitJob(job: JSONObject) {
         broadcast(JSONObject().put("type", "job_update").put("job", job))
+        syncForegroundService()
+    }
+
+    private fun syncForegroundService() {
+        val activeStatuses = setOf("queued", "inspecting", "downloading", "processing")
+        val active = jobs.values.filter { it.optString("status") in activeStatuses }
+        if (active.isEmpty()) {
+            if (fgsActive) {
+                fgsActive = false
+                DownloadForegroundService.stop(context)
+            }
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (fgsActive && now - lastFgsSyncMs < 550L) return
+        lastFgsSyncMs = now
+        fgsActive = true
+
+        val lead = active.firstOrNull { it.optString("status") == "downloading" } ?: active.first()
+        val avgPct = active.map { it.optDouble("progress", 0.0).coerceIn(0.0, 100.0) }.average().toInt()
+        val title = if (active.size == 1) {
+            lead.optClean("title", "ClipDock Transfer").take(46)
+        } else {
+            "Downloading ${active.size} items · $avgPct%"
+        }
+        val dl = lead.optLong("downloaded_bytes", 0L)
+        val tot = lead.optLong("total_bytes", 0L)
+        val spd = lead.optClean("speed_text")
+        val sizePart = when {
+            dl > 0L && tot > 0L -> "${formatBytesShort(dl)} / ${formatBytesShort(tot)}"
+            dl > 0L -> formatBytesShort(dl)
+            else -> lead.optClean("stage_label", "Downloading…")
+        }
+        val detail = listOfNotNull(sizePart, spd.takeIf { it.isNotEmpty() }).joinToString(" · ")
+        DownloadForegroundService.startOrUpdate(context, title, detail, avgPct)
+    }
+
+    private fun formatBytesShort(bytes: Long): String = when {
+        bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format("%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
     }
 
     private fun emitLibrary() {
@@ -1641,11 +1690,8 @@ class ClipDockEngine(private val context: Context) {
                     if (appliedRemoteTrim && trimStart != null) rpcPayload.put("trim_start", trimStart)
                     if (appliedRemoteTrim && trimEnd != null) rpcPayload.put("trim_end", trimEnd)
 
-                    workerResult = warmWorker.call(
-                        cmd = "download",
-                        payload = rpcPayload,
-                        onEvent = { ev ->
-                            if (cancelFlags[jobId] == true) return@call
+                    val onWorkerEvent: (JSONObject) -> Unit = { ev ->
+                        if (cancelFlags[jobId] != true) {
                             when (ev.optString("type")) {
                                 "meta" -> {
                                     val t = ev.optClean("title")
@@ -1658,6 +1704,8 @@ class ClipDockEngine(private val context: Context) {
                                     if (th.startsWith("http") && !job.optClean("thumbnail").startsWith("http")) job.put("thumbnail", th)
                                     val d = ev.optDouble("duration", 0.0)
                                     if (!d.isNaN() && d > 0.0) job.put("duration", d)
+                                    val estSz = ev.optLong("total_bytes", 0L)
+                                    if (estSz > 0L && job.optLong("total_bytes", 0L) <= 0L) job.put("total_bytes", estSz)
                                     emitJob(job)
                                 }
                                 "progress" -> {
@@ -1693,25 +1741,53 @@ class ClipDockEngine(private val context: Context) {
                                     }
                                 }
                             }
-                        },
-                        timeoutSec = 900L
-                    )
-
-                    if (workerResult.has("applied_remote_trim")) {
-                        appliedRemoteTrim = workerResult.optBoolean("applied_remote_trim", appliedRemoteTrim)
+                        }
                     }
-                    val realTitle = workerResult.optClean("title")
+
+                    val wr: JSONObject = try {
+                        warmWorker.call(
+                            cmd = "download",
+                            payload = rpcPayload,
+                            onEvent = onWorkerEvent,
+                            timeoutSec = 3600L
+                        )
+                    } catch (dnsErr: Exception) {
+                        val msgLow = (dnsErr.message ?: "").lowercase()
+                        val isDnsBlip = cancelFlags[jobId] != true && (
+                            msgLow.contains("errno 7") || msgLow.contains("no address associated") || msgLow.contains("transporterror")
+                        )
+                        if (isDnsBlip) {
+                            job.put("stage_label", "Reconnecting network & resuming…")
+                            emitJob(job)
+                            kotlinx.coroutines.delay(2200L)
+                            warmWorker.restartIfIdle()
+                            warmWorker.call(
+                                cmd = "download",
+                                payload = rpcPayload,
+                                onEvent = onWorkerEvent,
+                                timeoutSec = 3600L
+                            )
+                        } else {
+                            throw dnsErr
+                        }
+                    }
+                    workerResult = wr
+
+                    if (wr.has("applied_remote_trim")) {
+                        appliedRemoteTrim = wr.optBoolean("applied_remote_trim", appliedRemoteTrim)
+                    }
+                    val realTitle = wr.optClean("title")
                     if (realTitle.isNotEmpty() && isPlaceholderTitle(job.optClean("title"))) {
                         job.put("title", realTitle)
                     }
-                    val up = workerResult.optClean("uploader")
+                    val up = wr.optClean("uploader")
                     if (up.isNotEmpty() && req.optClean("uploader_hint").isEmpty()) req.put("uploader_hint", up)
-                    val th = workerResult.optClean("thumbnail")
+                    val th = wr.optClean("thumbnail")
                     if (th.startsWith("http") && !job.optClean("thumbnail").startsWith("http")) job.put("thumbnail", th)
-                    val d = workerResult.optDouble("duration", 0.0)
+                    val d = wr.optDouble("duration", 0.0)
                     if (!d.isNaN() && d > 0.0 && (job.isNull("duration") || job.optDouble("duration", 0.0) <= 0.0)) job.put("duration", d)
 
-                    val sp = workerResult.optClean("src_path")
+                    val sp = wr.optClean("src_path")
                     if (sp.isNotEmpty() && File(sp).exists()) {
                         srcFile = File(sp)
                     }
@@ -2054,13 +2130,12 @@ class ClipDockEngine(private val context: Context) {
             addOption("--newline")
             addOption("--no-check-formats")
             addOption("--no-mtime")
-            addOption("--force-ipv4")
+            addOption("--continue")
             addOption("--concurrent-fragments", "8")
-            addOption("--http-chunk-size", "10M")
-            addOption("--buffer-size", "16K")
-            addOption("--retries", "5")
-            addOption("--fragment-retries", "5")
-            addOption("--socket-timeout", "15")
+            addOption("--buffer-size", "64K")
+            addOption("--retries", "10")
+            addOption("--fragment-retries", "10")
+            addOption("--socket-timeout", "20")
             if (cachedInfoFile == null) {
                 addOption("--write-info-json")
             }

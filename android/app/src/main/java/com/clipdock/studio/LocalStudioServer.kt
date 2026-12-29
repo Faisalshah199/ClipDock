@@ -200,6 +200,9 @@ class LocalStudioServer(
                     val repo = query["repo"]?.takeIf { it.isNotBlank() }
                     writeJson(out, 200, engine.updater.checkForUpdate(repo).toString())
                 }
+                method == "GET" && path == "/api/app-update/progress" -> {
+                    writeJson(out, 200, engine.updater.getDownloadProgressJson().toString())
+                }
                 method == "POST" && path == "/api/app-update/install" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
                     val res = engine.updater.downloadVerifyAndInstall(
