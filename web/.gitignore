@@ -1,0 +1,17 @@
+# Python & runtime artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/
+downloads/
+*.session
+*.session-journal
+
+# Local secrets & configs
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+credentials.json
+.DS_Store

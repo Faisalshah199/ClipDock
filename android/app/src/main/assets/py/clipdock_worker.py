@@ -1,0 +1,810 @@
+"""Persistent warm Python 3.12 JSON-RPC worker for ClipDock Android v3.0.
+
+Eliminates per-download Python & yt-dlp cold-boot latency (0.00s startup after initial warm boot),
+deduplicates speculative pre-warm / inspect / download extractions in RAM, handles TikTok multi-host
+retries & portrait resolution matching, and powers official Telegram MTProto (Telethon) downloads.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Optional
+
+# Wire bundled zipapps (yt-dlp + pure-Python Telethon) and sibling modules before importing
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+YTDLP_PATH = os.environ.get("CLIPDOCK_YTDLP_PATH", "")
+if YTDLP_PATH and YTDLP_PATH not in sys.path:
+    sys.path.insert(0, YTDLP_PATH)
+
+TELETHON_ZIP = os.environ.get("CLIPDOCK_TELETHON_ZIP", "")
+if TELETHON_ZIP and os.path.exists(TELETHON_ZIP) and TELETHON_ZIP not in sys.path:
+    sys.path.insert(0, TELETHON_ZIP)
+
+import yt_dlp  # noqa: E402
+from telegram_client import (  # noqa: E402
+    TelegramSessionManager,
+    is_telegram_url,
+)
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+INFO_CACHE_TTL = 480.0
+
+CACHE_DIR = os.environ.get("CLIPDOCK_CACHE_DIR", "")
+QJS_PATH = os.environ.get("CLIPDOCK_QJS_PATH", "")
+NODE_PATH = os.environ.get("CLIPDOCK_NODE_PATH", "") or (shutil.which("node") or "")
+TG_STATE_DIR = Path(os.environ.get("CLIPDOCK_TG_DIR", "/tmp/clipdock_tg"))
+ARIA2C_BIN = os.environ.get("CLIPDOCK_ARIA2C_PATH", "")
+CA_CERT = os.environ.get("SSL_CERT_FILE", "")
+
+_OUT_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_TG_LOCK = threading.Lock()
+
+_INFO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_IN_FLIGHT: dict[str, threading.Event] = {}
+_CANCEL_FLAGS: dict[str, bool] = {}
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=6)
+_TG_MANAGER = TelegramSessionManager(TG_STATE_DIR)
+
+# Regional + backup TikTok mobile API hostnames (including Asia/Singapore cluster for South Asia)
+TIKTOK_FALLBACK_ARGS = [
+    {"tiktok": {"api_hostname": ["api22-normal-c-alisg.tiktokv.com"], "app_info": ["trill/35.1.3/350103/1180"]}},
+    {"tiktok": {"api_hostname": ["api22-normal-c-useast2a.tiktokv.com"]}},
+    {"tiktok": {"api_hostname": ["api19-normal-c-useast1a.tiktokv.com"]}},
+]
+
+
+class JobCancelled(Exception):
+    pass
+
+
+def emit(payload: dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with _OUT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def format_speed(bps: Optional[float]) -> str:
+    if not bps or bps <= 0:
+        return ""
+    if bps >= 1024 * 1024 * 1024:
+        return f"{bps / (1024 * 1024 * 1024):.2f} GiB/s"
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MiB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KiB/s"
+    return f"{int(bps)} B/s"
+
+
+def _js_runtimes() -> dict[str, dict[str, str]]:
+    rts: dict[str, dict[str, str]] = {}
+    if QJS_PATH and os.path.exists(QJS_PATH):
+        rts["quickjs"] = {"path": QJS_PATH}
+    if NODE_PATH and os.path.exists(NODE_PATH):
+        rts["node"] = {"path": NODE_PATH}
+    return rts
+
+
+def _base_ydl_opts(platform: str = "generic", extra_extractor_args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    ex_args: dict[str, Any] = {
+        "youtube": {"skip": ["hls", "translated_subs"]},
+    }
+    if extra_extractor_args:
+        for k, v in extra_extractor_args.items():
+            ex_args[k] = v
+
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "check_formats": False,
+        "updatetime": False,
+        "buffersize": 16384,
+        "socket_timeout": 18,
+        "retries": 3,
+        "fragment_retries": 3,
+        "concurrent_fragment_downloads": 8,
+        "http_chunk_size": 10 * 1024 * 1024,
+        "extractor_args": ex_args,
+    }
+    if CACHE_DIR:
+        opts["cachedir"] = CACHE_DIR
+    rts = _js_runtimes()
+    if rts:
+        opts["js_runtimes"] = rts
+    return opts
+
+
+def _is_tiktok_url(url: str, platform: str = "") -> bool:
+    return platform == "tiktok" or "tiktok.com" in (url or "").lower()
+
+
+def _extract_info_cached(url: str, platform: str = "generic", force_refresh: bool = False) -> dict[str, Any]:
+    """Deduplicated, cached info extraction shared across prewarm, inspect, and download."""
+    now = time.time()
+    wait_ev: Optional[threading.Event] = None
+    with _CACHE_LOCK:
+        if not force_refresh:
+            hit = _INFO_CACHE.get(url)
+            if hit and (now - hit[0]) <= INFO_CACHE_TTL:
+                return hit[1]
+            wait_ev = _IN_FLIGHT.get(url)
+            if wait_ev is None:
+                _IN_FLIGHT[url] = threading.Event()
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=28.0)
+        with _CACHE_LOCK:
+            hit = _INFO_CACHE.get(url)
+            if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
+                return hit[1]
+        # Previous prewarm failed or expired; fall through and extract directly
+        with _CACHE_LOCK:
+            if url not in _IN_FLIGHT:
+                _IN_FLIGHT[url] = threading.Event()
+
+    try:
+        info = _extract_info_live(url, platform)
+        with _CACHE_LOCK:
+            _INFO_CACHE[url] = (time.time(), info)
+            if len(_INFO_CACHE) > 40:
+                oldest = min(_INFO_CACHE, key=lambda k: _INFO_CACHE[k][0])
+                _INFO_CACHE.pop(oldest, None)
+        return info
+    finally:
+        with _CACHE_LOCK:
+            ev = _IN_FLIGHT.pop(url, None)
+            if ev is not None:
+                ev.set()
+
+
+def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
+    attempts: list[Optional[dict[str, Any]]] = [None]
+    if _is_tiktok_url(url, platform):
+        attempts.extend(TIKTOK_FALLBACK_ARGS)
+
+    last_err: Optional[Exception] = None
+    for ex_args in attempts:
+        opts = {**_base_ydl_opts(platform, ex_args), "skip_download": True}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and info.get("_type") == "playlist" and info.get("entries"):
+                entries = [e for e in info["entries"] if e]
+                if entries:
+                    info = entries[0]
+            if info:
+                return info
+        except Exception as exc:
+            last_err = exc
+            low = str(exc).lower()
+            if any(k in low for k in ("drm", "private account", "private post", "sign in", "login required")):
+                break
+
+    if last_err is not None:
+        raise last_err
+    raise ValueError("No downloadable media metadata was returned for this URL.")
+
+
+def _snap_height(h: int) -> int:
+    for std in (2160, 1440, 1080, 720, 480, 360, 240):
+        if h >= std - 40:
+            return std
+    return h
+
+
+def _height_label(h: int) -> str:
+    return {
+        2160: "4K Ultra HD",
+        1440: "1440p QHD",
+        1080: "1080p Full HD",
+        720: "720p HD",
+        480: "480p SD",
+        360: "360p Compact",
+        240: "240p Lite",
+    }.get(h, f"{h}p")
+
+
+def _build_inspect_response(url: str, platform: str, platform_label: str, info: dict[str, Any]) -> dict[str, Any]:
+    if info.get("has_drm"):
+        raise ValueError("This media is DRM-protected and cannot be downloaded.")
+
+    duration = float(info.get("duration") or 0.0)
+    raw_formats = info.get("formats") or []
+    best_by_height: dict[int, dict[str, Any]] = {}
+    best_audio_size = 0
+    has_any_video = False
+    has_any_audio = False
+
+    for f in raw_formats:
+        ext = str(f.get("ext") or "mp4").lower()
+        if ext in ("mhtml", "jpg", "jpeg", "png", "webp") or str(f.get("format_note") or "").lower() == "storyboard":
+            continue
+        vcodec = str(f.get("vcodec") or "none")
+        acodec = str(f.get("acodec") or "none")
+        height = int(f.get("height") or 0)
+        width = int(f.get("width") or 0)
+        # For vertical portrait videos (e.g. 720x1280 TikTok/Reels/Shorts), use shortest side as resolution tier!
+        eff_res = min(width, height) if (width > 0 and height > width) else height
+        fps = float(f.get("fps") or 0.0)
+        has_vid = vcodec != "none" or (height > 0 and acodec == "none")
+        has_aud = acodec != "none" or (not has_vid and ext in ("mp3", "m4a", "opus", "ogg", "wav", "flac", "aac"))
+
+        fsize = int(f.get("filesize") or f.get("filesize_approx") or 0)
+        tbr = float(f.get("tbr") or f.get("abr") or 0.0)
+        if fsize <= 0 and tbr > 0 and duration > 0:
+            fsize = int((tbr * 1000.0 / 8.0) * duration)
+
+        if has_vid:
+            has_any_video = True
+        if has_aud:
+            has_any_audio = True
+        if not has_vid and has_aud and fsize > best_audio_size:
+            best_audio_size = fsize
+
+        if has_vid and eff_res > 0:
+            bucket = _snap_height(eff_res)
+            score = (fps if fps > 0 else 30.0) * 1_000_000.0 + tbr * 1000.0 + (fsize / 1024.0)
+            prev = best_by_height.get(bucket)
+            if not prev or score > prev["score"]:
+                est_total = (fsize + (0 if has_aud else best_audio_size)) if fsize > 0 else None
+                best_by_height[bucket] = {
+                    "quality": str(bucket),
+                    "label": _height_label(bucket),
+                    "height": eff_res,
+                    "fps": int(round(fps)) if fps > 0 else None,
+                    "vcodec": vcodec.split(".")[0] if vcodec != "none" else "auto",
+                    "filesize": est_total,
+                    "score": score,
+                }
+
+    is_audio_only = (not has_any_video) and (has_any_audio or platform in ("soundcloud", "bandcamp"))
+    presets = [
+        {k: v for k, v in item.items() if k != "score"}
+        for _, item in sorted(best_by_height.items(), key=lambda kv: kv[0], reverse=True)
+    ]
+    if not presets:
+        presets = [{
+            "quality": "best",
+            "label": "Best Audio" if is_audio_only else "Best Available",
+            "height": None,
+            "fps": None,
+            "vcodec": "audio" if is_audio_only else "auto",
+            "filesize": best_audio_size or None,
+        }]
+
+    chapters = []
+    for i, c in enumerate(info.get("chapters") or []):
+        if c.get("start_time") is not None and c.get("end_time") is not None:
+            chapters.append({
+                "title": str(c.get("title") or f"Chapter {i + 1}"),
+                "start_time": float(c["start_time"]),
+                "end_time": float(c["end_time"]),
+            })
+
+    subs = []
+    seen = set()
+    for lang, tracks in (info.get("subtitles") or {}).items():
+        if len(subs) >= 15:
+            break
+        if tracks and lang not in seen:
+            seen.add(lang)
+            name = tracks[0].get("name") or lang.upper()
+            subs.append({"lang": lang, "name": str(name), "auto": False})
+    for lang in ("en", "es", "fr", "de", "ja", "ko", "ar", "ur", "hi", "pt"):
+        tracks = (info.get("automatic_captions") or {}).get(lang)
+        if tracks and lang not in seen:
+            seen.add(lang)
+            name = tracks[0].get("name") or lang.upper()
+            subs.append({"lang": lang, "name": f"{name} (Auto)", "auto": True})
+
+    ex_key = str(info.get("extractor_key") or "")
+    final_label = ex_key if (platform == "generic" and ex_key and ex_key.lower() != "generic") else platform_label
+
+    return {
+        "url": url,
+        "id": str(info.get("id") or uuid.uuid4().hex[:10]),
+        "title": str(info.get("title") or "Untitled Media"),
+        "uploader": str(info.get("uploader") or info.get("channel") or "Unknown Creator"),
+        "platform": platform,
+        "platform_label": final_label,
+        "duration": duration,
+        "thumbnail": info.get("thumbnail") or None,
+        "upload_date": info.get("upload_date") or None,
+        "view_count": info.get("view_count"),
+        "like_count": info.get("like_count"),
+        "description": (info.get("description") or "")[:400] or None,
+        "is_live": bool(info.get("is_live", False)),
+        "is_audio_only": is_audio_only,
+        "is_sample": False,
+        "formats": [],
+        "quality_presets": presets,
+        "chapters": chapters,
+        "subtitles": subs,
+    }
+
+
+def _build_format_selector(mode: str, container: str, quality: str, fallback: bool) -> str:
+    """Portrait-aware, container-safe format selector (handles both 1280x720 and 720x1280 vertical clips!)."""
+    q_int = int(quality) if quality.isdigit() else 0
+    if q_int > 0:
+        # Match EITHER landscape height<=Q OR vertical portrait width<=Q
+        vf_h = f"[height<={q_int}]"
+        vf_w = f"[width<={q_int}]"
+    else:
+        vf_h = ""
+        vf_w = ""
+
+    if mode == "audio":
+        return "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best" if fallback else "bestaudio/best"
+
+    if mode == "video_only":
+        if fallback:
+            return "bestvideo/best"
+        pref = "webm" if container == "webm" else "mp4"
+        if q_int > 0:
+            return (
+                f"bestvideo{vf_h}[ext={pref}]/bestvideo{vf_w}[ext={pref}]/"
+                f"bestvideo{vf_h}/bestvideo{vf_w}/best{vf_h}/best{vf_w}/bestvideo/best"
+            )
+        return f"bestvideo[ext={pref}]/bestvideo/best"
+
+    if mode == "gif":
+        if fallback:
+            return "best[height<=720]/best[width<=720]/bestvideo+bestaudio/best"
+        return (
+            "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[width<=720][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=720]+bestaudio/best[height<=720]/best[width<=720]/bestvideo+bestaudio/best"
+        )
+
+    # mode == "video"
+    if fallback:
+        if q_int > 0:
+            return f"best{vf_h}[ext=mp4]/best{vf_w}[ext=mp4]/bestvideo{vf_h}+bestaudio/bestvideo{vf_w}+bestaudio/bestvideo+bestaudio/best"
+        return "best[ext=mp4]/bestvideo+bestaudio/best"
+
+    if container == "webm":
+        if q_int > 0:
+            return (
+                f"bestvideo{vf_h}[ext=webm]+bestaudio[ext=webm]/"
+                f"bestvideo{vf_w}[ext=webm]+bestaudio[ext=webm]/"
+                f"bestvideo{vf_h}+bestaudio/bestvideo{vf_w}+bestaudio/best{vf_h}/best{vf_w}/bestvideo+bestaudio/best"
+            )
+        return "bestvideo[ext=webm]+bestaudio[ext=webm]/bestvideo+bestaudio/best"
+
+    if container == "mp4":
+        if q_int > 0:
+            return (
+                f"bestvideo{vf_h}[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                f"bestvideo{vf_w}[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                f"bestvideo{vf_h}[ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo{vf_w}[ext=mp4]+bestaudio[ext=m4a]/"
+                f"best{vf_h}[ext=mp4]/best{vf_w}[ext=mp4]/"
+                f"bestvideo{vf_h}+bestaudio/bestvideo{vf_w}+bestaudio/bestvideo+bestaudio/best"
+            )
+        return "bestvideo[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best"
+
+    if q_int > 0:
+        return f"bestvideo{vf_h}+bestaudio/bestvideo{vf_w}+bestaudio/best{vf_h}/best{vf_w}/bestvideo+bestaudio/best"
+    return "bestvideo+bestaudio/best"
+
+
+def _friendly_error(raw: str) -> str:
+    clean = ANSI_RE.sub("", raw or "Request failed")
+    low = clean.lower()
+    if "drm" in low:
+        return "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
+    if any(k in low for k in ("sign in", "logged-in", "login required", "private account", "private post", "cookies")):
+        return "This link requires sign-in or is private. Only publicly accessible links (or your signed-in Telegram chats) are supported."
+    if "unsupported url" in low or "no video formats" in low:
+        return "No downloadable public media was found at this URL."
+    return clean.replace("ERROR:", "").strip()[:220]
+
+
+def _handle_prewarm(req: dict[str, Any]) -> None:
+    req_id = req["req_id"]
+    url = req["url"]
+    platform = req.get("platform", "generic")
+    try:
+        if is_telegram_url(url):
+            with _TG_LOCK:
+                meta = _TG_MANAGER.inspect_link(url)
+            emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": meta.get("title", "")}})
+            return
+        info = _extract_info_cached(url, platform, force_refresh=False)
+        emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": str(info.get("title") or "")}})
+    except Exception as exc:
+        emit({"req_id": req_id, "type": "done", "result": {"warmed": False, "reason": str(exc)[:120]}})
+
+
+def _handle_inspect(req: dict[str, Any]) -> None:
+    req_id = req["req_id"]
+    url = req["url"]
+    platform = req.get("platform", "generic")
+    platform_label = req.get("platform_label", "Web Media")
+    try:
+        if is_telegram_url(url):
+            with _TG_LOCK:
+                tg_meta = _TG_MANAGER.inspect_link(url)
+            res = {
+                "url": tg_meta["url"],
+                "id": tg_meta["id"],
+                "title": tg_meta["title"],
+                "uploader": tg_meta["uploader"],
+                "platform": "telegram",
+                "platform_label": tg_meta["platform_label"],
+                "duration": float(tg_meta.get("duration") or 0.0),
+                "thumbnail": tg_meta.get("thumbnail"),
+                "upload_date": None,
+                "view_count": None,
+                "like_count": None,
+                "description": f"Telegram {tg_meta.get('media_kind', 'file')} · {tg_meta.get('filename', '')}",
+                "is_live": False,
+                "is_audio_only": bool(tg_meta.get("is_audio_only")),
+                "is_direct_file": bool(tg_meta.get("is_direct_file")),
+                "is_sample": False,
+                "formats": [],
+                "quality_presets": [{
+                    "quality": "best",
+                    "label": f"Original ({str(tg_meta.get('ext') or 'FILE').upper()})",
+                    "height": tg_meta.get("height"),
+                    "fps": None,
+                    "vcodec": tg_meta.get("media_kind", "file"),
+                    "filesize": tg_meta.get("filesize"),
+                }],
+                "chapters": [],
+                "subtitles": [],
+                "filename": tg_meta.get("filename"),
+                "ext": tg_meta.get("ext"),
+            }
+            emit({"req_id": req_id, "type": "done", "result": res})
+            return
+
+        info = _extract_info_cached(url, platform, force_refresh=False)
+        res = _build_inspect_response(url, platform, platform_label, info)
+        emit({"req_id": req_id, "type": "done", "result": res})
+    except Exception as exc:
+        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc))})
+
+
+def _handle_download(req: dict[str, Any]) -> None:
+    req_id = req["req_id"]
+    job_id = req["job_id"]
+    url = req["url"]
+    work_dir = Path(req["work_dir"])
+    work_dir.mkdir(parents=True, exist_ok=True)
+    mode = req.get("mode", "video")
+    quality = str(req.get("quality", "best"))
+    container = req.get("container", "mp4")
+    sub_lang = req.get("sub_lang") or None
+    trim_start = req.get("trim_start")
+    trim_end = req.get("trim_end")
+    platform = req.get("platform", "generic")
+    use_aria2c = bool(req.get("use_aria2c", False))
+    _CANCEL_FLAGS[job_id] = False
+
+    try:
+        # ---- Telegram Path (Public Embed OR Private/Large MTProto) ----
+        if is_telegram_url(url) or platform == "telegram":
+            emit({"req_id": req_id, "type": "progress", "progress": 2.0, "stage_label": "Connecting to Telegram"})
+
+            def _tg_prog(pct: float, bps: float, done: int, total: int, eta: Optional[int]) -> None:
+                emit({
+                    "req_id": req_id,
+                    "type": "progress",
+                    "progress": round(min(99.0, pct), 1),
+                    "speed_bps": bps,
+                    "speed_text": format_speed(bps),
+                    "downloaded_bytes": done,
+                    "total_bytes": total,
+                    "eta_seconds": eta,
+                    "stage_label": "Downloading from Telegram",
+                })
+
+            with _TG_LOCK:
+                tg_meta = _TG_MANAGER.download_link(
+                    url,
+                    work_dir,
+                    on_progress=_tg_prog,
+                    is_cancelled=lambda: _CANCEL_FLAGS.get(job_id, False),
+                )
+            if _CANCEL_FLAGS.get(job_id):
+                raise JobCancelled()
+            emit({
+                "req_id": req_id,
+                "type": "done",
+                "result": {
+                    "src_path": tg_meta["downloaded_path"],
+                    "title": tg_meta.get("title") or "Telegram Media",
+                    "uploader": tg_meta.get("uploader") or "Telegram",
+                    "thumbnail": tg_meta.get("thumbnail") or "",
+                    "duration": float(tg_meta.get("duration") or 0.0),
+                    "filename": tg_meta.get("filename") or "",
+                    "ext": tg_meta.get("ext") or "",
+                    "is_direct_file": bool(tg_meta.get("is_direct_file")),
+                    "media_kind": tg_meta.get("media_kind", "file"),
+                },
+            })
+            return
+
+        # ---- Standard / Social Media Path via Warm yt-dlp ----
+        last_emit = [0.0]
+
+        def progress_hook(d: dict[str, Any]) -> None:
+            if _CANCEL_FLAGS.get(job_id):
+                raise JobCancelled()
+            st = d.get("status")
+            now = time.monotonic()
+            if st == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                pct = (downloaded / total * 100.0) if total else 0.0
+                bps = d.get("speed") or 0.0
+                eta = d.get("eta")
+                if now - last_emit[0] >= 0.22 or pct >= 99.5:
+                    last_emit[0] = now
+                    emit({
+                        "req_id": req_id,
+                        "type": "progress",
+                        "progress": round(min(99.5, pct), 1),
+                        "speed_bps": float(bps) if bps else None,
+                        "speed_text": format_speed(bps),
+                        "downloaded_bytes": int(downloaded),
+                        "total_bytes": int(total) if total else None,
+                        "eta_seconds": int(eta) if eta is not None else None,
+                        "stage_label": "Downloading stream",
+                    })
+            elif st == "finished":
+                emit({
+                    "req_id": req_id,
+                    "type": "progress",
+                    "progress": 99.5,
+                    "speed_text": "",
+                    "eta_seconds": 0,
+                    "stage_label": "Merging streams",
+                })
+
+        def build_opts(fallback: bool, remote_trim: bool, allow_aria2c: bool, extra_ex_args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            opts = _base_ydl_opts(platform, extra_ex_args)
+            opts["outtmpl"] = str(work_dir / "source.%(ext)s")
+            opts["progress_hooks"] = [progress_hook]
+            opts["format"] = _build_format_selector(mode, container, quality, fallback)
+
+            if mode == "video" and container == "mp4":
+                opts["merge_output_format"] = "mp4"
+            elif mode == "video" and container == "mkv":
+                opts["merge_output_format"] = "mkv"
+            elif mode == "gif":
+                opts["merge_output_format"] = "mkv"
+
+            if sub_lang and mode == "video":
+                opts["writesubtitles"] = True
+                opts["writeautomaticsub"] = True
+                opts["subtitleslangs"] = [sub_lang]
+                opts["subtitlesformat"] = "srt/vtt/best"
+
+            if remote_trim and trim_end is not None and float(trim_end) > float(trim_start or 0.0):
+                opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(float(trim_start or 0.0), float(trim_end))])
+                opts["force_keyframes_at_cuts"] = True
+
+            # Only route direct non-session CDNs to aria2c (never YouTube, Dailymotion, TikTok, Instagram, Facebook!)
+            no_aria_platforms = ("youtube", "dailymotion", "tiktok", "instagram", "facebook")
+            if (
+                allow_aria2c
+                and not fallback
+                and not remote_trim
+                and ARIA2C_BIN
+                and os.path.exists(ARIA2C_BIN)
+                and platform not in no_aria_platforms
+                and not _is_tiktok_url(url, platform)
+            ):
+                args = ["-x", "16", "-s", "16", "-j", "16", "-k", "1M", "--file-allocation=none", "--max-tries=3", "--retry-wait=1"]
+                if CA_CERT and os.path.exists(CA_CERT):
+                    args.insert(0, f"--ca-certificate={CA_CERT}")
+                opts["external_downloader"] = {"default": ARIA2C_BIN}
+                opts["external_downloader_args"] = {"aria2c": args}
+            return opts
+
+        has_remote_trim = bool(
+            trim_end is not None and float(trim_end) > float(trim_start or 0.0) and float(req.get("duration_hint") or 0.0) > 120.0
+        )
+
+        # Reuse prewarmed/inspected info_dict in RAM -> near-instant start!
+        cached_info: Optional[dict[str, Any]] = None
+        if not sub_lang and not has_remote_trim:
+            # Wait briefly if a speculative prewarm for this exact URL is already in flight
+            ev = None
+            with _CACHE_LOCK:
+                hit = _INFO_CACHE.get(url)
+                if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
+                    cached_info = hit[1]
+                else:
+                    ev = _IN_FLIGHT.get(url)
+            if cached_info is None and ev is not None:
+                ev.wait(timeout=12.0)
+                with _CACHE_LOCK:
+                    hit = _INFO_CACHE.get(url)
+                    if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
+                        cached_info = hit[1]
+
+        if cached_info is not None:
+            emit({
+                "req_id": req_id,
+                "type": "meta",
+                "title": str(cached_info.get("title") or ""),
+                "uploader": str(cached_info.get("uploader") or cached_info.get("channel") or ""),
+                "thumbnail": str(cached_info.get("thumbnail") or ""),
+                "duration": float(cached_info.get("duration") or 0.0),
+            })
+
+        info: Optional[dict[str, Any]] = None
+        applied_remote_trim = has_remote_trim
+        primary_opts = build_opts(fallback=False, remote_trim=applied_remote_trim, allow_aria2c=use_aria2c)
+
+        try:
+            with yt_dlp.YoutubeDL(primary_opts) as ydl:
+                if cached_info is not None:
+                    info = ydl.process_ie_result(copy.deepcopy(cached_info), download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
+        except Exception as first_err:
+            if isinstance(first_err, JobCancelled) or _CANCEL_FLAGS.get(job_id):
+                raise JobCancelled()
+            # Purge stale cached info & clean work_dir
+            with _CACHE_LOCK:
+                _INFO_CACHE.pop(url, None)
+            for leftover in work_dir.iterdir():
+                try:
+                    leftover.unlink()
+                except Exception:
+                    pass
+            applied_remote_trim = False
+
+            # Build retry chain: TikTok rotates regional mobile API hostnames; others retry direct fallback
+            retry_configs: list[Optional[dict[str, Any]]] = []
+            if _is_tiktok_url(url, platform):
+                retry_configs.extend(TIKTOK_FALLBACK_ARGS)
+            retry_configs.append(None)
+
+            last_retry_err: Exception = first_err
+            for extra_ex in retry_configs:
+                if _CANCEL_FLAGS.get(job_id):
+                    raise JobCancelled()
+                for leftover in work_dir.iterdir():
+                    try:
+                        leftover.unlink()
+                    except Exception:
+                        pass
+                retry_opts = build_opts(fallback=True, remote_trim=False, allow_aria2c=False, extra_ex_args=extra_ex)
+                try:
+                    with yt_dlp.YoutubeDL(retry_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    if info:
+                        break
+                except Exception as rerr:
+                    if isinstance(rerr, JobCancelled) or _CANCEL_FLAGS.get(job_id):
+                        raise JobCancelled()
+                    last_retry_err = rerr
+                    info = None
+            if info is None:
+                raise last_retry_err
+
+        if info and info.get("_type") == "playlist" and info.get("entries"):
+            entries = [e for e in info["entries"] if e]
+            if entries:
+                info = entries[0]
+
+        if info:
+            with _CACHE_LOCK:
+                _INFO_CACHE[url] = (time.time(), info)
+
+        cands = [
+            p for p in work_dir.iterdir()
+            if p.is_file() and p.stat().st_size > 0 and p.suffix.lstrip(".").lower() not in ("part", "ytdl", "json", "jpg", "webp", "png", "srt", "vtt", "aria2")
+        ]
+        if not cands:
+            # Handle photo-only posts (e.g. TikTok photo slideshow or image posts) gracefully instead of failing!
+            img_cands = [
+                p for p in work_dir.iterdir()
+                if p.is_file() and p.stat().st_size > 0 and p.suffix.lstrip(".").lower() in ("jpg", "jpeg", "png", "webp")
+            ]
+            if img_cands:
+                cands = img_cands
+            else:
+                raise RuntimeError("No downloadable media stream was produced.")
+
+        src = max(cands, key=lambda p: p.stat().st_size)
+        emit({
+            "req_id": req_id,
+            "type": "done",
+            "result": {
+                "src_path": str(src),
+                "title": str((info or {}).get("title") or ""),
+                "uploader": str((info or {}).get("uploader") or (info or {}).get("channel") or ""),
+                "thumbnail": str((info or {}).get("thumbnail") or ""),
+                "duration": float((info or {}).get("duration") or 0.0),
+                "applied_remote_trim": applied_remote_trim,
+            },
+        })
+    except JobCancelled:
+        emit({"req_id": req_id, "type": "cancelled"})
+    except Exception as exc:
+        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc))})
+    finally:
+        _CANCEL_FLAGS.pop(job_id, None)
+
+
+def _handle_telegram_rpc(req: dict[str, Any]) -> None:
+    req_id = req["req_id"]
+    cmd = req["cmd"]
+    try:
+        with _TG_LOCK:
+            if cmd == "tg_status":
+                res = _TG_MANAGER.get_status()
+            elif cmd == "tg_send_code":
+                res = _TG_MANAGER.send_code(int(req["api_id"]), str(req["api_hash"]), str(req["phone"]))
+            elif cmd == "tg_verify_code":
+                res = _TG_MANAGER.verify_code(str(req["code"]))
+            elif cmd == "tg_verify_2fa":
+                res = _TG_MANAGER.verify_2fa(str(req["password"]))
+            elif cmd == "tg_logout":
+                res = _TG_MANAGER.logout()
+            else:
+                raise ValueError(f"Unknown Telegram command: {cmd}")
+        emit({"req_id": req_id, "type": "done", "result": res})
+    except Exception as exc:
+        emit({"req_id": req_id, "type": "error", "error": str(exc)[:240]})
+
+
+def main() -> None:
+    emit({
+        "type": "ready",
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
+        "telethon_available": _TG_MANAGER.is_telethon_available(),
+    })
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        cmd = req.get("cmd")
+        if cmd == "shutdown":
+            break
+        elif cmd == "cancel":
+            jid = req.get("job_id")
+            if jid:
+                _CANCEL_FLAGS[jid] = True
+        elif cmd == "prewarm":
+            _EXECUTOR.submit(_handle_prewarm, req)
+        elif cmd == "inspect":
+            _EXECUTOR.submit(_handle_inspect, req)
+        elif cmd == "download":
+            _EXECUTOR.submit(_handle_download, req)
+        elif cmd and cmd.startswith("tg_"):
+            _EXECUTOR.submit(_handle_telegram_rpc, req)
+
+    _EXECUTOR.shutdown(wait=False)
+
+
+if __name__ == "__main__":
+    main()

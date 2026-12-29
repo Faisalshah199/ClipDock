@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ClipDock — Fast Social Media Downloader &amp; Clip Studio</title>
+  <meta name="description" content="Fast, interactive social media downloader and clip studio for YouTube, TikTok, Instagram, X, Reddit, Vimeo, SoundCloud, Bluesky, and 1,000+ public sites." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Subtle analog studio grain -->
+  <div class="grain-layer" aria-hidden="true"></div>
+
+  <!-- Desktop Drag & Drop URL Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-overlay-card">
+      <div class="drop-icon-ring">
+        <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+        </svg>
+      </div>
+      <p class="drop-title">Drop media link to inspect</p>
+      <p class="drop-sub">Release anywhere to load formats and timeline trimmer</p>
+    </div>
+  </div>
+
+  <!-- Slim Mobile-Safe Top App Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#capture" class="brand" id="brandHome" aria-label="ClipDock Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <rect x="2" y="4" width="24" height="20" rx="5" stroke="currentColor" stroke-width="2" />
+            <circle cx="9.5" cy="14" r="3.2" stroke="currentColor" stroke-width="1.8" />
+            <circle cx="18.5" cy="14" r="3.2" stroke="currentColor" stroke-width="1.8" />
+            <path d="M12.7 14h2.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            <circle cx="9.5" cy="14" r="1.2" fill="var(--accent)" />
+          </svg>
+        </span>
+        <span class="brand-name">ClipDock</span>
+      </a>
+
+      <!-- Desktop Segmented Tabs (automatically moved to bottom bar on mobile) -->
+      <nav class="view-tabs desktop-only-tabs" role="tablist" aria-label="Workspace sections">
+        <button id="tabCapture" class="view-tab active" role="tab" aria-selected="true" data-view="capture">
+          Capture
+        </button>
+        <button id="tabQueue" class="view-tab" role="tab" aria-selected="false" data-view="queue">
+          Queue
+          <span id="queueCountBadge" class="tab-count hidden">0</span>
+        </button>
+        <button id="tabVault" class="view-tab" role="tab" aria-selected="false" data-view="vault">
+          Vault
+          <span id="vaultCountBadge" class="tab-count subtle">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="engineStatus" class="engine-pill" type="button" title="Media engine status">
+          <span class="status-dot" id="engineDot"></span>
+          <span id="engineStatusText" class="mono">Starting</span>
+        </button>
+
+        <button id="soundToggle" class="icon-btn desktop-sound-btn" type="button" title="Toggle completion chime" aria-pressed="true">
+          <svg id="soundOnIcon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          </svg>
+          <svg id="soundOffIcon" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <line x1="23" y1="9" x2="17" y2="15" />
+            <line x1="17" y1="9" x2="23" y2="15" />
+          </svg>
+        </button>
+
+        <button id="settingsBtn" class="icon-btn" type="button" title="Settings: Telegram Private Chats & App Updates" aria-label="Open Settings">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+
+        <button id="themeToggle" class="icon-btn" type="button" title="Switch Light / Darkroom theme" aria-label="Toggle color theme">
+          <svg id="sunIcon" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg id="moonIcon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- ==================== VIEW 1: CAPTURE & WORKBENCH ==================== -->
+    <section id="viewCapture" class="view-section active" aria-labelledby="heroHeading">
+      <div class="capture-hero" id="captureHero">
+        <div class="hero-copy">
+          <h1 id="heroHeading" class="hero-title">Save any clip or file fast.</h1>
+          <p class="hero-subtitle">
+            Social videos, Telegram public &amp; private chats, and 16&times; direct website files — with pause/resume and studio trimming.
+          </p>
+        </div>
+
+        <!-- Mode switcher: Social & TG / File Manager / Batch -->
+        <div class="input-mode-row">
+          <div class="mode-pills" role="group" aria-label="Input mode">
+            <button id="btnSingleMode" type="button" class="mini-pill active">Social &amp; TG</button>
+            <button id="btnFileMode" type="button" class="mini-pill">File Manager</button>
+            <button id="btnBatchMode" type="button" class="mini-pill">Batch</button>
+          </div>
+          <span class="shortcut-hint mono desktop-hint">Press <kbd>⌘K</kbd> or drag a link</span>
+        </div>
+
+        <!-- Single URL Dropbar + Instant Save Bar -->
+        <form id="inspectForm" class="capture-card" autocomplete="off">
+          <div class="url-field-wrap">
+            <span id="platformChip" class="platform-chip" data-platform="generic" title="Detected platform">
+              <span id="platformIcon" class="platform-icon"></span>
+              <span id="platformLabel">Link</span>
+            </span>
+            <input
+              id="urlInput"
+              type="text"
+              inputmode="url"
+              class="url-input"
+              placeholder="Paste YouTube, TikTok, IG, X, Telegram or web link…"
+              aria-label="Social media or Telegram URL"
+              spellcheck="false"
+            />
+            <button id="clearUrlBtn" type="button" class="field-clear hidden" aria-label="Clear URL">&times;</button>
+          </div>
+
+          <!-- Context hint shown when a Telegram link is detected -->
+          <div id="telegramHintRow" class="tg-inline-hint hidden">
+            <span id="telegramHintText">Telegram link detected — public posts work instantly; connect your account for private chats &amp; large files.</span>
+            <button id="openTgSettingsBtn" type="button" class="btn btn-secondary btn-xs">Telegram Login</button>
+          </div>
+
+          <!-- Instant Quick-Save Presets (Green Hole-style effortless 1-tap control) -->
+          <div class="quick-preset-row" role="group" aria-label="Quick download preset">
+            <button type="button" class="preset-chip active" data-quick-preset="mp4_720">720p MP4</button>
+            <button type="button" class="preset-chip" data-quick-preset="mp4_1080">1080p MP4</button>
+            <button type="button" class="preset-chip" data-quick-preset="mp4_best">Best Video</button>
+            <button type="button" class="preset-chip" data-quick-preset="mp3_192">MP3 Audio</button>
+            <button type="button" class="preset-chip" data-quick-preset="mute_720">Mute Video</button>
+          </div>
+
+          <div class="capture-action-row">
+            <button id="pasteBtn" type="button" class="btn btn-secondary">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              Paste
+            </button>
+            <button id="inspectBtn" type="submit" class="btn btn-secondary">
+              <span class="btn-label">Trim &amp; Inspect</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+            <button id="quickSaveBtn" type="button" class="btn btn-primary btn-instant">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+              </svg>
+              <span id="quickSaveLabel">Quick Save</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Direct Website File Download Manager (16x Multi-Connection + Pause/Resume) -->
+        <form id="fileManagerForm" class="capture-card hidden" autocomplete="off">
+          <div class="url-field-wrap">
+            <span class="platform-chip" data-platform="file" title="Direct File Manager">
+              <span class="platform-icon">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+              </span>
+              <span>File 16&times;</span>
+            </span>
+            <input
+              id="fileUrlInput"
+              type="text"
+              inputmode="url"
+              class="url-input"
+              placeholder="Paste direct file URL (APK, ZIP, PDF, ISO, MP4, DOC)…"
+              aria-label="Direct file URL"
+              spellcheck="false"
+            />
+            <button id="clearFileUrlBtn" type="button" class="field-clear hidden" aria-label="Clear file URL">&times;</button>
+          </div>
+
+          <div id="fileProbeCard" class="file-probe-card hidden">
+            <div class="file-probe-top">
+              <strong id="fileProbeName" class="file-probe-name">filename.zip</strong>
+              <span id="fileProbeSize" class="tag mono">—</span>
+            </div>
+            <div class="file-probe-meta mono">
+              <span id="fileProbeType">application/octet-stream</span>
+              <span>·</span>
+              <span id="fileProbeResume">Pause &amp; Resume ready</span>
+            </div>
+          </div>
+
+          <details class="file-headers-drawer" id="fileHeadersDrawer">
+            <summary class="extras-summary">
+              <span>Custom Filename &amp; Optional Headers (Referer / Cookie)</span>
+              <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </summary>
+            <div class="file-headers-body">
+              <input id="fileCustomNameInput" type="text" class="studio-input mono" placeholder="Optional custom filename (e.g. report.pdf)" />
+              <input id="fileRefererInput" type="text" class="studio-input mono" placeholder="Optional Referer URL (for protected download links)" />
+              <input id="fileCookieInput" type="text" class="studio-input mono" placeholder="Optional Cookie header (local request only)" />
+            </div>
+          </details>
+
+          <div class="capture-action-row">
+            <button id="pasteFileBtn" type="button" class="btn btn-secondary">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              Paste
+            </button>
+            <button id="probeFileBtn" type="button" class="btn btn-secondary">
+              <span class="btn-label">Probe Info</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+            <button id="startFileDownloadBtn" type="submit" class="btn btn-primary btn-instant">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+              </svg>
+              <span>Download File 16&times;</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- Batch Queue Form -->
+        <form id="batchForm" class="batch-panel hidden">
+          <textarea
+            id="batchTextarea"
+            class="batch-textarea mono"
+            rows="4"
+            placeholder="Paste one link per line (up to 25 links)…"
+            aria-label="Batch URLs"
+          ></textarea>
+          <div class="batch-toolbar">
+            <div class="batch-controls">
+              <label class="inline-select">
+                <span>Mode</span>
+                <select id="batchModeSelect">
+                  <option value="video">Video</option>
+                  <option value="audio">Audio</option>
+                  <option value="video_only">Mute</option>
+                  <option value="file">Direct File</option>
+                </select>
+              </label>
+              <label class="inline-select">
+                <span>Quality</span>
+                <select id="batchQualitySelect">
+                  <option value="best">Best</option>
+                  <option value="1080">1080p</option>
+                  <option value="720" selected>720p</option>
+                  <option value="480">480p</option>
+                </select>
+              </label>
+              <label class="inline-select">
+                <span>Format</span>
+                <select id="batchContainerSelect">
+                  <option value="mp4">MP4</option>
+                  <option value="mkv">MKV</option>
+                  <option value="webm">WEBM</option>
+                  <option value="mp3">MP3</option>
+                  <option value="m4a">M4A</option>
+                </select>
+              </label>
+            </div>
+            <div class="batch-submit-row">
+              <span id="batchCountLabel" class="mono muted-text">0 links</span>
+              <button id="batchEnqueueBtn" type="submit" class="btn btn-primary">Queue All</button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Error / Info Banner -->
+        <div id="inspectAlert" class="alert-bar hidden" role="alert">
+          <span class="alert-text" id="inspectAlertText"></span>
+          <button id="inspectAlertClose" type="button" class="alert-close" aria-label="Dismiss message">&times;</button>
+        </div>
+
+        <!-- Idle Showcase: Studio Samples (web) + Compact Supported Sites -->
+        <div id="idleShowcase" class="idle-showcase">
+          <div class="samples-section">
+            <div class="section-label-row">
+              <span class="section-eyebrow">Interactive Studio Samples</span>
+              <span class="section-hint">Test trimming, GIF rendering &amp; audio spectrum right away</span>
+            </div>
+            <div id="samplesGrid" class="samples-grid"></div>
+          </div>
+
+          <div class="supported-strip" aria-label="Supported public platforms">
+            <span class="supported-label">Supports</span>
+            <div class="supported-list">
+              <span>YouTube</span>
+              <span>TikTok</span>
+              <span>Instagram</span>
+              <span>Facebook</span>
+              <span>X</span>
+              <span>Telegram</span>
+              <span>Direct Files (16&times;)</span>
+              <span>Reddit</span>
+              <span>Vimeo</span>
+              <span>SoundCloud</span>
+              <span>Bluesky</span>
+              <span>+1,000 sites</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== MEDIA INSPECTOR WORKBENCH ==================== -->
+      <div id="workbench" class="workbench hidden" aria-live="polite">
+        <div class="workbench-header">
+          <div class="wb-meta-badges">
+            <span id="wbPlatformBadge" class="tag tag-solid">YouTube</span>
+            <span id="wbDurationBadge" class="tag mono">00:00</span>
+            <span id="wbDateBadge" class="tag mono hidden"></span>
+          </div>
+          <button id="wbCloseBtn" type="button" class="btn btn-ghost btn-sm">
+            &larr; Back
+          </button>
+        </div>
+
+        <div class="workbench-grid">
+          <!-- Left Stage: Preview, Metadata, Dual-Handle Trimmer & Chapters -->
+          <div class="wb-stage">
+            <figure class="media-preview-frame">
+              <img id="wbThumb" src="" alt="Media preview thumbnail" />
+              <div class="preview-overlay-bottom">
+                <button id="saveThumbBtn" type="button" class="overlay-chip-btn" title="Download cover thumbnail">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2" />
+                    <circle cx="8.5" cy="8.5" r="1.5" />
+                    <path d="M21 15l-5-5L5 21" />
+                  </svg>
+                  Save Cover
+                </button>
+              </div>
+            </figure>
+
+            <div class="wb-info-block">
+              <h2 id="wbTitle" class="wb-title">Media Title</h2>
+              <div class="wb-byline">
+                <span id="wbUploader" class="wb-creator">Creator</span>
+                <span id="wbStats" class="wb-stats mono"></span>
+              </div>
+              <p id="wbDesc" class="wb-desc hidden"></p>
+            </div>
+
+            <!-- Interactive Dual-Handle Timeline Trimmer -->
+            <div id="trimmerBox" class="trimmer-box">
+              <div class="trimmer-header">
+                <div class="trimmer-title-group">
+                  <span class="control-label">Clip Range Trimmer</span>
+                  <span id="trimDurationBadge" class="trim-pill mono">Full clip</span>
+                </div>
+                <button id="resetTrimBtn" type="button" class="text-btn hidden">Reset full</button>
+              </div>
+
+              <div id="timelineTrack" class="timeline-track" role="group" aria-label="Trim timeline">
+                <div id="timelineChapters" class="timeline-chapters"></div>
+                <div id="timelineSelection" class="timeline-selection"></div>
+                <button id="handleStart" type="button" class="timeline-handle handle-start" aria-label="Trim start time" title="Drag to set start time"></button>
+                <button id="handleEnd" type="button" class="timeline-handle handle-end" aria-label="Trim end time" title="Drag to set end time"></button>
+              </div>
+
+              <div class="timecode-row">
+                <label class="timecode-field">
+                  <span>In</span>
+                  <input id="trimStartInput" type="text" class="mono" value="00:00" aria-label="Start timecode" />
+                </label>
+                <div class="trim-progress-label mono" id="trimFractionLabel">100%</div>
+                <label class="timecode-field">
+                  <span>Out</span>
+                  <input id="trimEndInput" type="text" class="mono" value="00:00" aria-label="End timecode" />
+                </label>
+              </div>
+
+              <div id="chaptersList" class="chapters-list hidden"></div>
+            </div>
+          </div>
+
+          <!-- Right Stage: Mode, Quality Matrix, Audio/GIF Settings, Extras, CTA -->
+          <div class="wb-controls">
+            <div class="control-group">
+              <span class="control-label">Output Mode</span>
+              <div class="mode-segmented" role="radiogroup" aria-label="Download mode">
+                <button type="button" class="seg-btn active" data-mode="video" aria-checked="true">Video</button>
+                <button type="button" class="seg-btn" data-mode="audio" aria-checked="false">Audio</button>
+                <button type="button" class="seg-btn" data-mode="video_only" aria-checked="false">Mute</button>
+                <button type="button" class="seg-btn" data-mode="gif" aria-checked="false">GIF</button>
+              </div>
+            </div>
+
+            <div id="qualitySection" class="control-group">
+              <div class="control-label-row">
+                <span class="control-label">Resolution</span>
+                <span id="estSizeHeader" class="mono muted-text"></span>
+              </div>
+              <div id="qualityGrid" class="quality-grid"></div>
+            </div>
+
+            <div id="videoOptionsSection" class="control-row-split">
+              <div class="control-group">
+                <span class="control-label">Container</span>
+                <div class="chip-row" id="videoContainerChips">
+                  <button type="button" class="choice-chip active" data-container="mp4">MP4</button>
+                  <button type="button" class="choice-chip" data-container="mkv">MKV</button>
+                  <button type="button" class="choice-chip" data-container="webm">WebM</button>
+                </div>
+              </div>
+              <div class="control-group" id="subtitleGroup">
+                <label class="control-label" for="subtitleSelect">Subtitles</label>
+                <select id="subtitleSelect" class="studio-select">
+                  <option value="">None</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="audioOptionsSection" class="control-group hidden">
+              <span class="control-label">Audio Codec</span>
+              <div class="chip-row" id="audioContainerChips">
+                <button type="button" class="choice-chip active" data-container="mp3">MP3</button>
+                <button type="button" class="choice-chip" data-container="m4a">M4A</button>
+                <button type="button" class="choice-chip" data-container="flac">FLAC</button>
+                <button type="button" class="choice-chip" data-container="opus">OPUS</button>
+                <button type="button" class="choice-chip" data-container="wav">WAV</button>
+              </div>
+
+              <div class="sub-control" id="audioBitrateGroup">
+                <span class="control-label">Bitrate</span>
+                <div class="chip-row" id="bitrateChips">
+                  <button type="button" class="choice-chip" data-bitrate="128">128k</button>
+                  <button type="button" class="choice-chip active" data-bitrate="192">192k</button>
+                  <button type="button" class="choice-chip" data-bitrate="256">256k</button>
+                  <button type="button" class="choice-chip" data-bitrate="320">320k</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="gifOptionsSection" class="control-group hidden">
+              <div class="gif-note">
+                Two-pass Lanczos + Sierra2 dithering. Trim to 2–12s for sharp, fast loops.
+              </div>
+              <div class="control-row-split">
+                <div>
+                  <span class="control-label">Frame Rate</span>
+                  <div class="chip-row" id="gifFpsChips">
+                    <button type="button" class="choice-chip" data-fps="10">10 fps</button>
+                    <button type="button" class="choice-chip active" data-fps="15">15 fps</button>
+                    <button type="button" class="choice-chip" data-fps="24">24 fps</button>
+                  </div>
+                </div>
+                <div>
+                  <span class="control-label">Width</span>
+                  <div class="chip-row" id="gifWidthChips">
+                    <button type="button" class="choice-chip" data-width="360">360px</button>
+                    <button type="button" class="choice-chip active" data-width="480">480px</button>
+                    <button type="button" class="choice-chip" data-width="640">640px</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <details class="extras-drawer" id="extrasDrawer">
+              <summary class="extras-summary">
+                <span>Post-Processing &amp; Naming</span>
+                <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </summary>
+              <div class="extras-body">
+                <label class="toggle-row">
+                  <span>
+                    <strong>Normalize Audio Loudness</strong>
+                    <small>Master to −14 LUFS standard</small>
+                  </span>
+                  <input type="checkbox" id="optNormalize" class="switch-input" />
+                </label>
+                <label class="toggle-row">
+                  <span>
+                    <strong>Embed Metadata &amp; Cover</strong>
+                    <small>Write title, creator &amp; artwork</small>
+                  </span>
+                  <input type="checkbox" id="optMetadata" class="switch-input" checked />
+                </label>
+                <div class="filename-config">
+                  <label class="control-label" for="filenameTemplateInput">Filename Template</label>
+                  <input id="filenameTemplateInput" type="text" class="studio-input mono" value="{title}" />
+                  <div class="token-row">
+                    <button type="button" class="token-chip mono" data-token="{title}">{title}</button>
+                    <button type="button" class="token-chip mono" data-token="{uploader}">{uploader}</button>
+                    <button type="button" class="token-chip mono" data-token="{resolution}">{resolution}</button>
+                    <button type="button" class="token-chip mono" data-token="{date}">{date}</button>
+                  </div>
+                  <div class="filename-preview mono" id="filenamePreview">preview.mp4</div>
+                </div>
+              </div>
+            </details>
+
+            <div class="wb-cta-bar">
+              <button id="startDownloadBtn" type="button" class="btn btn-primary btn-lg">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                </svg>
+                <span id="downloadBtnText">Download MP4</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compact Live Queue Dock -->
+      <section id="liveDock" class="live-dock hidden" aria-label="Active downloads">
+        <div class="dock-header">
+          <div class="dock-title-row">
+            <h2 class="dock-heading">Transfers</h2>
+            <span id="dockActiveSummary" class="mono muted-text"></span>
+          </div>
+          <button id="openFullQueueBtn" type="button" class="text-btn">See all &rarr;</button>
+        </div>
+        <div id="liveDockList" class="job-list"></div>
+      </section>
+    </section>
+
+    <!-- ==================== VIEW 2: FULL DOWNLOAD QUEUE ==================== -->
+    <section id="viewQueue" class="view-section" aria-label="Download Queue">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Transfers</h2>
+          <p class="section-subtitle">Multi-connection turbo speed, progress &amp; history.</p>
+        </div>
+        <button id="clearFinishedJobsBtn" type="button" class="btn btn-secondary btn-sm">Clear Done</button>
+      </div>
+
+      <div id="fullQueueList" class="job-list"></div>
+
+      <div id="queueEmptyState" class="empty-state">
+        <p class="empty-title">No transfers yet</p>
+        <p class="empty-desc">Paste any public link on the Capture screen and tap Quick Save.</p>
+        <button type="button" class="btn btn-secondary" data-nav="capture">Go to Capture</button>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: MEDIA VAULT / LIBRARY ==================== -->
+    <section id="viewVault" class="view-section" aria-label="Media Vault">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">Media Vault</h2>
+          <p class="section-subtitle">Play, capture frames, share, or manage downloaded files.</p>
+        </div>
+        <div class="storage-pill mono" id="vaultStoragePill">0 B</div>
+      </div>
+
+      <div class="vault-toolbar">
+        <div class="filter-pills" role="group" aria-label="Filter media type">
+          <button type="button" class="mini-pill active" data-filter="all">All</button>
+          <button type="button" class="mini-pill" data-filter="video">Video</button>
+          <button type="button" class="mini-pill" data-filter="audio">Audio</button>
+          <button type="button" class="mini-pill" data-filter="gif">GIF</button>
+          <button type="button" class="mini-pill" data-filter="file">Files</button>
+        </div>
+        <div class="vault-search-wrap">
+          <input id="vaultSearchInput" type="search" class="studio-input" placeholder="Search saved clips…" aria-label="Search media vault" />
+          <select id="vaultSortSelect" class="studio-select" aria-label="Sort media">
+            <option value="newest">Newest</option>
+            <option value="largest">Largest</option>
+            <option value="name">A–Z</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="vaultGrid" class="vault-grid"></div>
+
+      <div id="vaultEmptyState" class="empty-state">
+        <p class="empty-title">Your Vault is empty</p>
+        <p class="empty-desc">Saved videos, audio tracks, and GIFs appear here and in your Downloads folder.</p>
+        <button type="button" class="btn btn-secondary" data-nav="capture">Capture first clip</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native-Style Mobile Bottom Navigation Bar -->
+  <nav class="mobile-bottom-nav" role="tablist" aria-label="Mobile navigation">
+    <button type="button" class="bnav-btn active" data-view="capture" aria-selected="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 8v8m0 0l-3-3m3 3l3-3" />
+      </svg>
+      <span>Capture</span>
+    </button>
+    <button type="button" class="bnav-btn" data-view="queue" aria-selected="false">
+      <span class="bnav-icon-wrap">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        <span id="mobileQueueBadge" class="bnav-badge hidden">0</span>
+      </span>
+      <span>Transfers</span>
+    </button>
+    <button type="button" class="bnav-btn" data-view="vault" aria-selected="false">
+      <span class="bnav-icon-wrap">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="4" width="20" height="16" rx="3" />
+          <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none" />
+        </svg>
+        <span id="mobileVaultBadge" class="bnav-badge subtle hidden">0</span>
+      </span>
+      <span>Vault</span>
+    </button>
+  </nav>
+
+  <!-- ==================== STUDIO MEDIA PLAYER MODAL ==================== -->
+  <div id="playerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
+    <div class="player-dialog">
+      <div class="player-header">
+        <div class="player-title-wrap">
+          <span id="playerBadge" class="tag mono">MP4</span>
+          <h3 id="playerTitle" class="player-title">Clip Title</h3>
+        </div>
+        <button id="closePlayerBtn" type="button" class="icon-btn" aria-label="Close player">&times;</button>
+      </div>
+
+      <div class="player-stage" id="playerStage">
+        <video id="videoPlayer" class="studio-video hidden" controls playsinline crossorigin="anonymous"></video>
+
+        <div id="audioDeck" class="audio-deck hidden">
+          <div class="audio-deck-top">
+            <img id="audioCover" class="audio-cover" src="" alt="Track artwork" />
+            <div class="audio-meta">
+              <span id="audioPlatformTag" class="tag mono">AUDIO</span>
+              <h4 id="audioTrackName">Track Title</h4>
+              <p id="audioTrackSub" class="mono muted-text">Stereo Stream</p>
+            </div>
+          </div>
+          <canvas id="spectrumCanvas" class="spectrum-canvas" width="680" height="150" aria-label="Live audio frequency spectrum"></canvas>
+          <audio id="audioPlayer" class="studio-audio" controls crossorigin="anonymous"></audio>
+        </div>
+
+        <div id="gifStage" class="gif-stage hidden">
+          <img id="gifPreviewImg" src="" alt="Animated GIF preview" />
+        </div>
+      </div>
+
+      <div class="player-footer">
+        <div class="player-tools">
+          <button id="snapshotBtn" type="button" class="btn btn-secondary btn-sm hidden">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+            Snap Frame
+          </button>
+
+          <label id="speedControlWrap" class="inline-select hidden">
+            <span>Speed</span>
+            <select id="playbackSpeedSelect">
+              <option value="0.5">0.5×</option>
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2.0×</option>
+            </select>
+          </label>
+
+          <label id="loopControlWrap" class="inline-check hidden">
+            <input type="checkbox" id="loopToggle" />
+            <span>Loop</span>
+          </label>
+        </div>
+
+        <a id="playerSaveLink" href="#" download class="btn btn-primary btn-sm">
+          Save File
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== SETTINGS & UPDATES MODAL ==================== -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="player-dialog settings-dialog">
+      <div class="player-header">
+        <div class="player-title-wrap">
+          <span class="tag tag-solid mono">v3.0</span>
+          <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
+        </div>
+        <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
+      </div>
+
+      <div class="settings-body">
+        <!-- Telegram Account Section -->
+        <section class="settings-section" aria-labelledby="tgSectionHeading">
+          <div class="settings-section-head">
+            <div>
+              <h4 id="tgSectionHeading" class="settings-heading">Telegram Account (Private Chats &amp; Large Files)</h4>
+              <p class="settings-sub">Public channel links work without login. Connect your own account to download from private chats/channels you belong to (respects protected/no-forward chats). Stored locally on your device only.</p>
+            </div>
+            <span id="tgStatusBadge" class="tag mono">Not Connected</span>
+          </div>
+
+          <p id="tgStatusDetail" class="settings-note mono hidden"></p>
+
+          <div id="tgStepCredentials" class="settings-form-grid">
+            <label class="settings-field">
+              <span class="control-label">API ID (from my.telegram.org)</span>
+              <input id="tgApiIdInput" type="text" inputmode="numeric" class="studio-input mono" placeholder="e.g. 12345678" autocomplete="off" />
+            </label>
+            <label class="settings-field">
+              <span class="control-label">API Hash</span>
+              <input id="tgApiHashInput" type="password" class="studio-input mono" placeholder="32-character hex hash" autocomplete="off" />
+            </label>
+            <label class="settings-field settings-field-full">
+              <span class="control-label">Phone Number (with country code)</span>
+              <input id="tgPhoneInput" type="tel" class="studio-input mono" placeholder="+923001234567" autocomplete="off" />
+            </label>
+            <div class="settings-btn-row settings-field-full">
+              <button id="tgSendCodeBtn" type="button" class="btn btn-primary btn-sm">Send Telegram Code</button>
+            </div>
+          </div>
+
+          <div id="tgCodeWrap" class="settings-form-grid hidden">
+            <label class="settings-field settings-field-full">
+              <span class="control-label">Login Code (sent to your Telegram app)</span>
+              <input id="tgCodeInput" type="text" inputmode="numeric" class="studio-input mono" placeholder="5-digit code" autocomplete="off" />
+            </label>
+            <div class="settings-btn-row settings-field-full">
+              <button id="tgVerifyCodeBtn" type="button" class="btn btn-primary btn-sm">Verify Code</button>
+              <button id="tgResetAuthBtn" type="button" class="btn btn-secondary btn-sm">Start Over</button>
+            </div>
+          </div>
+
+          <div id="tg2faWrap" class="settings-form-grid hidden">
+            <label class="settings-field settings-field-full">
+              <span class="control-label">Two-Step Verification Password</span>
+              <input id="tg2faInput" type="password" class="studio-input" placeholder="Your Telegram cloud password" autocomplete="off" />
+            </label>
+            <div class="settings-btn-row settings-field-full">
+              <button id="tgVerify2faBtn" type="button" class="btn btn-primary btn-sm">Unlock Account</button>
+            </div>
+          </div>
+
+          <div id="tgConnectedActions" class="settings-btn-row hidden">
+            <button id="tgLogoutBtn" type="button" class="btn btn-danger-ghost btn-sm">Disconnect Telegram</button>
+          </div>
+        </section>
+
+        <!-- In-App Self-Update System (GitHub Releases) -->
+        <section class="settings-section" aria-labelledby="updateSectionHeading">
+          <div class="settings-section-head">
+            <div>
+              <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
+              <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
+            </div>
+            <span id="appVerLabel" class="tag mono">v3.0.0</span>
+          </div>
+
+          <div class="settings-form-grid">
+            <label class="settings-field settings-field-full">
+              <span class="control-label">GitHub Releases Repository (owner/repo)</span>
+              <input id="updateRepoInput" type="text" class="studio-input mono" placeholder="owner/clipdock" autocomplete="off" />
+            </label>
+            <div class="settings-btn-row settings-field-full">
+              <button id="checkAppUpdateBtn" type="button" class="btn btn-primary btn-sm">Check for Updates</button>
+              <button id="updateYtDlpBtn" type="button" class="btn btn-secondary btn-sm">Update yt-dlp Extractor</button>
+            </div>
+          </div>
+
+          <div id="appUpdateResult" class="update-result-box hidden">
+            <p id="appUpdateMsg" class="settings-note"></p>
+            <button id="installAppUpdateBtn" type="button" class="btn btn-primary btn-sm hidden">Download &amp; Install Update</button>
+          </div>
+        </section>
+
+        <!-- Preferences -->
+        <section class="settings-section">
+          <label class="toggle-row">
+            <span>
+              <strong>Completion Chime</strong>
+              <small>Play subtle studio tone when a download finishes</small>
+            </span>
+            <input type="checkbox" id="settingsSoundToggle" class="switch-input" checked />
+          </label>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>ClipDock — Public, non-DRM media &amp; authorized files only. Respect creators &amp; copyright.</span>
+      <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+        <a id="apkDownloadLink" href="/api/download-apk" download="ClipDock-v3.0.apk" class="btn btn-secondary btn-sm hidden">Download Android APK</a>
+        <span class="mono" id="footerVersion">yt-dlp + aria2c + ffmpeg</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

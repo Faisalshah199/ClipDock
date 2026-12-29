@@ -1,0 +1,60 @@
+name: Build & Publish Android Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode Release Keystore
+        if: ${{ secrets.CLIPDOCK_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.CLIPDOCK_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/clipdock-release.keystore"
+
+      - name: Build Signed Release APK
+        working-directory: android
+        env:
+          CLIPDOCK_KEYSTORE_PATH: ${{ runner.temp }}/clipdock-release.keystore
+          CLIPDOCK_STORE_PASSWORD: ${{ secrets.CLIPDOCK_STORE_PASSWORD }}
+          CLIPDOCK_KEY_ALIAS: ${{ secrets.CLIPDOCK_KEY_ALIAS }}
+          CLIPDOCK_KEY_PASSWORD: ${{ secrets.CLIPDOCK_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Prepare Release Artifacts & SHA-256
+        run: |
+          TAG="${GITHUB_REF_NAME:-v3.0.0}"
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="ClipDock-${TAG}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+          sha256sum "$APK_OUT" > "${APK_OUT}.sha256"
+          cat "${APK_OUT}.sha256"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ClipDock-*.apk
+            ClipDock-*.apk.sha256

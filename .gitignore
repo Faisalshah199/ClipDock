@@ -1,0 +1,45 @@
+# Build artifacts & caches
+build/
+**/build/
+.gradle/
+**/.gradle/
+.idea/
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+
+# Secrets, signing credentials & local configs (NEVER COMMIT)
+local.properties
+**/local.properties
+.env
+.env.*
+**/.env
+**/.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+google-services.json
+GoogleService-Info.plist
+credentials.json
+token.json
+
+# Runtime user data & Telegram sessions
+downloads/
+**/downloads/
+.telegram/
+**/.telegram/
+*.session
+*.session-journal
+.DS_Store
+Thumbs.db
