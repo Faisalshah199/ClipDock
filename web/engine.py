@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -302,6 +303,34 @@ class MediaEngine:
             self._executor, self._probe_direct_file_sync, url, referer, user_agent, cookie
         )
 
+    @staticmethod
+    def _normalize_direct_file_url(url_str: str) -> str:
+        """Convert common cloud share page links into direct download endpoints."""
+        m = re.search(r"drive\.google\.com/file/d/([a-zA-Z0-9_-]{10,})", url_str)
+        if m:
+            return f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t"
+        m2 = re.search(r"drive\.google\.com/(?:open|uc)\?[^#]*\bid=([a-zA-Z0-9_-]{10,})", url_str)
+        if m2 and "drive.usercontent.google.com" not in url_str:
+            return f"https://drive.usercontent.google.com/download?id={m2.group(1)}&export=download&confirm=t"
+        if "dropbox.com/" in url_str.lower():
+            if "dl=0" in url_str:
+                return url_str.replace("dl=0", "dl=1")
+            if "dl=1" not in url_str:
+                sep = "&" if "?" in url_str else "?"
+                return f"{url_str}{sep}dl=1"
+        return url_str
+
+    @staticmethod
+    def _is_signed_or_single_use_url(url_str: str) -> bool:
+        low = url_str.lower()
+        return any(
+            k in low
+            for k in (
+                "x-amz-signature", "signature=", "sig=", "token=", "expires=",
+                "auth=", "hdnea=", "st=", "se=", "sp=", "drive.usercontent.google.com",
+            )
+        )
+
     def _probe_direct_file_sync(
         self,
         url: str,
@@ -311,29 +340,43 @@ class MediaEngine:
     ) -> dict[str, Any]:
         if url.lower().startswith("tg://"):
             raise ValueError("Telegram links use the built-in Telegram downloader.")
+        url = self._normalize_direct_file_url(url)
         headers = {"User-Agent": user_agent or BROWSER_HEADERS["User-Agent"]}
-        if referer:
+        if referer and referer.lower() != "null":
             headers["Referer"] = referer
-        if cookie:
+        if cookie and cookie.lower() != "null":
             headers["Cookie"] = cookie
 
         current_url = url
         resp = None
+        last_exc: Optional[Exception] = None
         for method in ("HEAD", "GET"):
             req_headers = dict(headers)
             if method == "GET":
                 req_headers["Range"] = "bytes=0-0"
             try:
                 req = urllib.request.Request(current_url, headers=req_headers, method=method)
-                resp = urllib.request.urlopen(req, timeout=12)
+                resp = urllib.request.urlopen(req, timeout=14)
                 current_url = resp.geturl()
                 validate_url(current_url)
                 break
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if method == "HEAD" and exc.code in (400, 401, 403, 405, 410, 501):
+                    continue
+                if method == "GET":
+                    if exc.code in (401, 403):
+                        raise ValueError(f"Server rejected access (HTTP {exc.code}) — link may need a Referer/Cookie header or fresh download link.")
+                    if exc.code == 410:
+                        raise ValueError("Download link expired (HTTP 410 Gone) — copy a fresh download link from the source site.")
+                    raise ValueError(f"File server returned HTTP {exc.code}.")
             except Exception as exc:
+                last_exc = exc
                 if method == "GET":
                     raise ValueError(f"Could not probe file URL: {str(exc)[:180]}")
 
-        assert resp is not None
+        if resp is None:
+            raise ValueError(f"Could not probe file URL: {str(last_exc)[:180]}")
         try:
             ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
             cdisp = resp.headers.get("Content-Disposition") or ""
@@ -736,7 +779,17 @@ class MediaEngine:
             platform = req.platform_hint
 
         job_id = uuid.uuid4().hex[:12]
-        title = req.custom_filename or req.title_hint or (STUDIO_SAMPLES[url]["title"] if url in STUDIO_SAMPLES else url)
+        raw_hint = (req.custom_filename or req.title_hint or "").strip()
+        if raw_hint.lower() in ("null", "undefined"):
+            raw_hint = ""
+        if raw_hint and not raw_hint.startswith(("http://", "https://")):
+            title = raw_hint
+        elif url in STUDIO_SAMPLES:
+            title = STUDIO_SAMPLES[url]["title"]
+        elif req.mode == MediaMode.FILE:
+            title = self._extract_filename("", url, "application/octet-stream")
+        else:
+            title = f"{platform_label} Media"
         trim_range = None
         if req.mode != MediaMode.FILE and (req.trim_start is not None or req.trim_end is not None):
             s = float(req.trim_start or 0.0)
@@ -905,16 +958,31 @@ class MediaEngine:
         keep_for_resume = False
         try:
             job.status = JobStatus.INSPECTING
-            job.stage_label = "Connecting (16× Turbo)"
+            job.stage_label = "Connecting"
             self._emit_job(job)
 
-            try:
-                probe = self._probe_direct_file_sync(req.url, req.referer, req.user_agent, req.cookie)
-            except Exception:
-                probe = {"url": req.url, "filename": req.custom_filename or self._extract_filename("", req.url, "application/octet-stream"), "filesize": None}
+            normalized_url = self._normalize_direct_file_url(req.url)
+            is_signed = self._is_signed_or_single_use_url(normalized_url)
+            clean_custom = (req.custom_filename or "").strip()
+            if clean_custom.lower() in ("null", "undefined"):
+                clean_custom = ""
+            clean_ref = (req.referer or "").strip()
+            if clean_ref.lower() in ("null", "undefined"):
+                clean_ref = ""
+            clean_cookie = (req.cookie or "").strip()
+            if clean_cookie.lower() in ("null", "undefined"):
+                clean_cookie = ""
+
+            if is_signed:
+                probe = {"url": normalized_url, "filename": clean_custom or self._extract_filename("", normalized_url, "application/octet-stream"), "filesize": None, "resumable": False}
+            else:
+                try:
+                    probe = self._probe_direct_file_sync(normalized_url, clean_ref or None, req.user_agent, clean_cookie or None)
+                except Exception:
+                    probe = {"url": normalized_url, "filename": clean_custom or self._extract_filename("", normalized_url, "application/octet-stream"), "filesize": None, "resumable": False}
 
             target_url = probe["url"]
-            resolved_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(req.custom_filename or probe["filename"]).name)[:120] or "download.bin"
+            resolved_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(clean_custom or probe["filename"]).name)[:120] or "download.bin"
             ext = resolved_name.rsplit(".", 1)[-1].lower() if "." in resolved_name else "bin"
             job.title = resolved_name
             job.container = ext
@@ -928,20 +996,20 @@ class MediaEngine:
             downloaded_ok = False
 
             aria2 = shutil.which("aria2c")
-            if aria2:
+            use_aria2 = bool(aria2) and not is_signed and not self._is_signed_or_single_use_url(target_url)
+            if use_aria2 and aria2:
                 cmd = [
                     aria2, "--no-conf", "--dir", str(work_dir), "--out", part_name,
                     "--continue=true", "--allow-overwrite=true", "--auto-file-renaming=false",
                     "--file-allocation=none", "--summary-interval=1", "--console-log-level=notice",
                     "--download-result=hide", "-x", "16", "-s", "16", "-j", "16", "-k", "1M",
                     "--max-tries=5", "--retry-wait=2",
+                    f"--user-agent={req.user_agent or BROWSER_HEADERS['User-Agent']}",
                 ]
-                if req.referer:
-                    cmd.append(f"--referer={req.referer}")
-                if req.user_agent:
-                    cmd.append(f"--user-agent={req.user_agent}")
-                if req.cookie:
-                    cmd.extend(["--header", f"Cookie: {req.cookie}"])
+                if clean_ref:
+                    cmd.append(f"--referer={clean_ref}")
+                if clean_cookie:
+                    cmd.extend(["--header", f"Cookie: {clean_cookie}"])
                 cmd.extend(["--", target_url])
 
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -990,16 +1058,33 @@ class MediaEngine:
             if not downloaded_ok:
                 existing = part_file.stat().st_size if part_file.exists() else 0
                 headers = {"User-Agent": req.user_agent or BROWSER_HEADERS["User-Agent"]}
-                if req.referer:
-                    headers["Referer"] = req.referer
-                if req.cookie:
-                    headers["Cookie"] = req.cookie
+                if clean_ref:
+                    headers["Referer"] = clean_ref
+                if clean_cookie:
+                    headers["Cookie"] = clean_cookie
                 if existing > 0:
                     headers["Range"] = f"bytes={existing}-"
                 u_req = urllib.request.Request(target_url, headers=headers)
                 t0 = time.monotonic()
-                with urllib.request.urlopen(u_req, timeout=30) as resp:
+                try:
+                    resp = urllib.request.urlopen(u_req, timeout=30)
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403):
+                        raise RuntimeError(f"Server rejected download (HTTP {exc.code}) — link may need a Referer/Cookie header or fresh download link.")
+                    if exc.code == 410:
+                        raise RuntimeError("Download link expired (HTTP 410 Gone) — copy a fresh download link from the website.")
+                    raise RuntimeError(f"File server returned HTTP {exc.code}.")
+                with resp:
                     status_code = getattr(resp, "status", 200)
+                    cdisp = resp.headers.get("Content-Disposition") or ""
+                    ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip().lower()
+                    if not clean_custom and cdisp:
+                        better = self._extract_filename(cdisp, resp.geturl(), ctype)
+                        if better and "." in better:
+                            resolved_name = better
+                            ext = resolved_name.rsplit(".", 1)[-1].lower()
+                            job.title = resolved_name
+                            job.container = ext
                     append = (status_code == 206 and existing > 0)
                     offset = existing if append else 0
                     clen = resp.headers.get("Content-Length")
@@ -1040,7 +1125,10 @@ class MediaEngine:
             out_name = self._unique_filename(stem, ext)
             out_path = DOWNLOADS_DIR / out_name
             shutil.move(str(part_file), str(out_path))
-            self._finalize_job(job, req, out_path, local_thumb=None)
+            local_thumb = None
+            if ext in ("mp4", "mkv", "webm", "mov", "avi", "jpg", "jpeg", "png", "webp"):
+                local_thumb = self._cache_thumbnail(job.job_id, None, out_path)
+            self._finalize_job(job, req, out_path, local_thumb=local_thumb)
         finally:
             self._active_procs.pop(job.job_id, None)
             if not keep_for_resume:

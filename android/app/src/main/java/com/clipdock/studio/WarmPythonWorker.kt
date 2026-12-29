@@ -23,7 +23,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.0.0"
+        private const val WORKER_ASSET_STAMP = "3.1.0"
     }
 
     private data class PendingCall(
@@ -58,11 +58,21 @@ class WarmPythonWorker(private val context: Context) {
         private set
 
     @Volatile
+    var lastBootError: String? = null
+        private set
+
+    @Volatile
+    private var lastFailedBootMs: Long = 0L
+
+    @Volatile
     private var shuttingDown = false
 
-    fun ensureStarted(waitTimeoutMs: Long = 20_000L): Boolean {
+    fun ensureStarted(waitTimeoutMs: Long = 12_000L): Boolean {
         if (shuttingDown) return false
         if (isReady && process?.isAlive == true) return true
+        // Avoid repeated slow boot retries back-to-back if boot just failed
+        val now = System.currentTimeMillis()
+        if (lastFailedBootMs > 0L && now - lastFailedBootMs < 5_000L) return false
 
         val readySignal = CompletableFuture<Boolean>()
         synchronized(startLock) {
@@ -72,7 +82,9 @@ class WarmPythonWorker(private val context: Context) {
 
             val pythonBin = findPythonBin()
             if (pythonBin == null) {
-                Log.e(TAG, "Bundled libpython.so binary not found")
+                lastBootError = "Bundled libpython.so binary not found"
+                lastFailedBootMs = System.currentTimeMillis()
+                Log.e(TAG, lastBootError!!)
                 return false
             }
 
@@ -82,24 +94,29 @@ class WarmPythonWorker(private val context: Context) {
             val ytdlpZip = File(context.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp").absolutePath
             val qjsBin = findBundledLib("libqjs.so", "youtubedl-android/packages/quickjs/usr/bin/qjs")?.absolutePath ?: ""
             val aria2Bin = findBundledLib("libaria2c.so", "youtubedl-android/packages/aria2c/usr/bin/aria2c")?.absolutePath ?: ""
+            val ffmpegBin = findBundledLib("libffmpeg.so", "youtubedl-android/packages/ffmpeg/usr/bin/ffmpeg")?.absolutePath ?: ""
+            val nativeDir = context.applicationInfo.nativeLibraryDir
             val ldPath = listOf(
                 File(basePkgDir, "python/usr/lib").absolutePath,
                 File(basePkgDir, "ffmpeg/usr/lib").absolutePath,
                 File(basePkgDir, "aria2c/usr/lib").absolutePath,
-                context.applicationInfo.nativeLibraryDir
+                nativeDir
             ).joinToString(":")
 
             val workerScript = File(scriptDir, "clipdock_worker.py")
             val telethonZip = File(scriptDir, "telethon_bundle.zip")
 
             try {
-                val pb = ProcessBuilder(pythonBin.absolutePath, "-I", "-u", workerScript.absolutePath).apply {
+                // CRITICAL: Do NOT pass "-I" to libpython.so! "-I" implies "-E", which ignores PYTHONHOME on Android!
+                val pb = ProcessBuilder(pythonBin.absolutePath, "-u", workerScript.absolutePath).apply {
                     val env = environment()
                     env["PYTHONHOME"] = pythonHome
+                    env["HOME"] = pythonHome
                     env["LD_LIBRARY_PATH"] = ldPath
                     env["SSL_CERT_FILE"] = sslCert
                     env["TMPDIR"] = context.cacheDir.absolutePath
-                    env["HOME"] = context.filesDir.absolutePath
+                    val sysPath = System.getenv("PATH") ?: "/system/bin"
+                    env["PATH"] = "$sysPath:$nativeDir"
                     env["PYTHONDONTWRITEBYTECODE"] = "1"
                     env["CLIPDOCK_YTDLP_PATH"] = ytdlpZip
                     env["CLIPDOCK_TELETHON_ZIP"] = telethonZip.absolutePath
@@ -107,6 +124,7 @@ class WarmPythonWorker(private val context: Context) {
                     env["CLIPDOCK_TG_DIR"] = telegramDir.absolutePath
                     env["CLIPDOCK_QJS_PATH"] = qjsBin
                     env["CLIPDOCK_ARIA2C_PATH"] = aria2Bin
+                    env["CLIPDOCK_FFMPEG_PATH"] = ffmpegBin
                     redirectErrorStream(false)
                 }
 
@@ -114,13 +132,18 @@ class WarmPythonWorker(private val context: Context) {
                 process = proc
                 writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
 
-                // Drain stderr silently to prevent pipe deadlock
+                // Drain stderr silently to prevent pipe deadlock and capture boot error if any
                 thread(name = "clipdock-py-err", isDaemon = true) {
                     try {
                         BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { br ->
                             while (true) {
                                 val errLine = br.readLine() ?: break
-                                if (errLine.isNotBlank()) Log.d(TAG, "[py-err] ${errLine.take(180)}")
+                                if (errLine.isNotBlank()) {
+                                    if (!isReady && lastBootError == null) {
+                                        lastBootError = errLine.take(200)
+                                    }
+                                    Log.d(TAG, "[py-err] ${errLine.take(180)}")
+                                }
                             }
                         }
                     } catch (_: Exception) {
@@ -143,6 +166,8 @@ class WarmPythonWorker(private val context: Context) {
                                 if (type == "ready") {
                                     ytDlpVersion = msg.optString("yt_dlp_version", ytDlpVersion)
                                     telethonAvailable = msg.optBoolean("telethon_available", false)
+                                    lastBootError = null
+                                    lastFailedBootMs = 0L
                                     isReady = true
                                     readySignal.complete(true)
                                     Log.i(TAG, "Warm Python worker ready: yt-dlp=$ytDlpVersion telethon=$telethonAvailable")
@@ -167,23 +192,28 @@ class WarmPythonWorker(private val context: Context) {
                         }
                     } catch (_: Exception) {
                     } finally {
+                        if (!isReady) lastFailedBootMs = System.currentTimeMillis()
                         isReady = false
                         readySignal.complete(false)
                         failAllPending("Media worker restarted unexpectedly.")
                     }
                 }
             } catch (e: Exception) {
+                lastBootError = e.message ?: "Failed to start Python process"
+                lastFailedBootMs = System.currentTimeMillis()
                 Log.e(TAG, "Failed to start warm Python worker", e)
                 readySignal.complete(false)
                 return false
             }
         }
 
-        return try {
+        val ok = try {
             readySignal.get(waitTimeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: Exception) {
+            lastFailedBootMs = System.currentTimeMillis()
             false
         }
+        return ok
     }
 
     fun call(

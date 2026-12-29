@@ -158,10 +158,10 @@ class LocalStudioServer(
                 method == "POST" && path == "/api/probe-file" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
                     val probed = engine.probeDirectFile(
-                        rawUrl = req.optString("url"),
-                        referer = req.optString("referer").takeIf { it.isNotBlank() },
-                        userAgent = req.optString("user_agent").takeIf { it.isNotBlank() },
-                        cookie = req.optString("cookie").takeIf { it.isNotBlank() }
+                        rawUrl = cleanJsonStr(req, "url"),
+                        referer = cleanJsonStr(req, "referer").takeIf { it.isNotBlank() },
+                        userAgent = cleanJsonStr(req, "user_agent").takeIf { it.isNotBlank() },
+                        cookie = cleanJsonStr(req, "cookie").takeIf { it.isNotBlank() }
                     )
                     writeJson(out, 200, probed.toString())
                 }
@@ -172,18 +172,18 @@ class LocalStudioServer(
                     val req = JSONObject(String(body, Charsets.UTF_8))
                     val res = engine.telegramSendCode(
                         apiId = req.optInt("api_id", 0),
-                        apiHash = req.optString("api_hash"),
-                        phone = req.optString("phone")
+                        apiHash = cleanJsonStr(req, "api_hash"),
+                        phone = cleanJsonStr(req, "phone")
                     )
                     writeJson(out, 200, res.toString())
                 }
                 method == "POST" && path == "/api/telegram/verify-code" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
-                    writeJson(out, 200, engine.telegramVerifyCode(req.optString("code")).toString())
+                    writeJson(out, 200, engine.telegramVerifyCode(cleanJsonStr(req, "code")).toString())
                 }
                 method == "POST" && path == "/api/telegram/verify-2fa" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
-                    writeJson(out, 200, engine.telegramVerify2fa(req.optString("password")).toString())
+                    writeJson(out, 200, engine.telegramVerify2fa(cleanJsonStr(req, "password")).toString())
                 }
                 method == "POST" && path == "/api/telegram/logout" -> {
                     writeJson(out, 200, engine.telegramLogout().toString())
@@ -193,7 +193,7 @@ class LocalStudioServer(
                 }
                 method == "POST" && path == "/api/app-update/config" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
-                    engine.updater.setConfiguredRepo(req.optString("github_repo"))
+                    engine.updater.setConfiguredRepo(cleanJsonStr(req, "github_repo"))
                     writeJson(out, 200, engine.updater.getConfigJson().toString())
                 }
                 method == "GET" && path == "/api/app-update/check" -> {
@@ -203,8 +203,8 @@ class LocalStudioServer(
                 method == "POST" && path == "/api/app-update/install" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
                     val res = engine.updater.downloadVerifyAndInstall(
-                        apkUrl = req.optString("apk_url"),
-                        expectedSha256 = req.optString("expected_sha256").takeIf { it.isNotBlank() }
+                        apkUrl = cleanJsonStr(req, "apk_url"),
+                        expectedSha256 = cleanJsonStr(req, "expected_sha256").takeIf { it.isNotBlank() }
                     )
                     writeJson(out, 200, res.toString())
                 }
@@ -499,5 +499,11 @@ class LocalStudioServer(
             }
         }
         return map
+    }
+
+    private fun cleanJsonStr(obj: JSONObject, key: String, fallback: String = ""): String {
+        if (!obj.has(key) || obj.isNull(key)) return fallback
+        val v = obj.optString(key, "").trim()
+        return if (v.isEmpty() || v.equals("null", ignoreCase = true)) fallback else v
     }
 }

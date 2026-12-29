@@ -89,6 +89,7 @@
 
     // Input bar & modes
     btnSingleMode: $("btnSingleMode"),
+    btnTelegramMode: $("btnTelegramMode"),
     btnFileMode: $("btnFileMode"),
     btnBatchMode: $("btnBatchMode"),
     inspectForm: $("inspectForm"),
@@ -104,6 +105,17 @@
     telegramHintRow: $("telegramHintRow"),
     telegramHintText: $("telegramHintText"),
     openTgSettingsBtn: $("openTgSettingsBtn"),
+
+    // Dedicated Telegram form
+    telegramForm: $("telegramForm"),
+    tgUrlInput: $("tgUrlInput"),
+    clearTgUrlBtn: $("clearTgUrlBtn"),
+    tgTabBadge: $("tgTabBadge"),
+    tgTabStatusText: $("tgTabStatusText"),
+    tgTabConnectBtn: $("tgTabConnectBtn"),
+    pasteTgBtn: $("pasteTgBtn"),
+    inspectTgBtn: $("inspectTgBtn"),
+    startTgDownloadBtn: $("startTgDownloadBtn"),
 
     // File Manager form
     fileManagerForm: $("fileManagerForm"),
@@ -460,14 +472,22 @@
   function switchInputMode(mode) {
     state.inputMode = mode;
     dom.btnSingleMode.classList.toggle("active", mode === "single");
+    if (dom.btnTelegramMode) dom.btnTelegramMode.classList.toggle("active", mode === "telegram");
     if (dom.btnFileMode) dom.btnFileMode.classList.toggle("active", mode === "file");
     dom.btnBatchMode.classList.toggle("active", mode === "batch");
     dom.inspectForm.classList.toggle("hidden", mode !== "single");
+    if (dom.telegramForm) dom.telegramForm.classList.toggle("hidden", mode !== "telegram");
     if (dom.fileManagerForm) dom.fileManagerForm.classList.toggle("hidden", mode !== "file");
     dom.batchForm.classList.toggle("hidden", mode !== "batch");
     hideAlert();
-    if (mode === "file" && dom.fileUrlInput) dom.fileUrlInput.focus();
-    else if (mode === "batch") dom.batchTextarea.focus();
+    if (mode === "telegram") {
+      loadTelegramStatus();
+      if (dom.tgUrlInput) dom.tgUrlInput.focus();
+    } else if (mode === "file" && dom.fileUrlInput) {
+      dom.fileUrlInput.focus();
+    } else if (mode === "batch") {
+      dom.batchTextarea.focus();
+    }
   }
 
   function switchView(view) {
@@ -517,6 +537,23 @@
     return "";
   }
 
+  function deriveInitialTitle(url, plat) {
+    try {
+      if (plat.key === "file") {
+        const path = new URL(url).pathname;
+        const seg = decodeURIComponent(path.split("/").pop() || "").trim();
+        if (seg && seg.includes(".")) return seg.slice(0, 100);
+      }
+      if (plat.key === "telegram") {
+        const m = url.match(/t\.me\/(?:c\/)?([^/?#]+)\/(\d+)/i);
+        if (m) return `Telegram · ${m[1]} #${m[2]}`;
+        return "Telegram Media";
+      }
+    } catch {}
+    if (plat.label && plat.key !== "generic") return `${plat.label} Media`;
+    return "Web Media";
+  }
+
   async function quickSaveNow() {
     let url = (dom.urlInput.value || "").trim();
     if (!url) {
@@ -537,20 +574,21 @@
     const isDirectFile = plat.key === "file";
     dom.quickSaveBtn.disabled = true;
     try {
+      const body = {
+        url,
+        mode: isDirectFile ? "file" : preset.mode,
+        quality: preset.quality,
+        container: isDirectFile ? "bin" : preset.container,
+        audio_bitrate: preset.audio_bitrate || "192",
+        embed_metadata: true,
+        embed_thumbnail: true,
+        platform_hint: plat.key,
+        title_hint: deriveInitialTitle(url, plat),
+      };
       const res = await fetch("/api/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url,
-          mode: isDirectFile ? "file" : preset.mode,
-          quality: preset.quality,
-          container: isDirectFile ? "bin" : preset.container,
-          audio_bitrate: preset.audio_bitrate || "192",
-          embed_metadata: true,
-          embed_thumbnail: true,
-          platform_hint: plat.key,
-          title_hint: url,
-        }),
+        body: JSON.stringify(body),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Quick Save failed.");
@@ -566,6 +604,52 @@
     }
   }
 
+  async function startTelegramDownload(evt) {
+    evt.preventDefault();
+    let url = (dom.tgUrlInput?.value || "").trim();
+    if (!url) {
+      const clip = await readClipboardText();
+      if (clip) {
+        url = clip;
+        dom.tgUrlInput.value = clip;
+        dom.clearTgUrlBtn?.classList.remove("hidden");
+      } else {
+        showAlert("Paste a Telegram post link (t.me/channel/123 or private t.me/c/…) first.");
+        dom.tgUrlInput?.focus();
+        return;
+      }
+    }
+    hideAlert();
+    dom.startTgDownloadBtn.disabled = true;
+    try {
+      const res = await fetch("/api/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          mode: "video",
+          quality: "best",
+          container: "mp4",
+          embed_metadata: true,
+          embed_thumbnail: true,
+          platform_hint: "telegram",
+          title_hint: deriveInitialTitle(url, { key: "telegram", label: "Telegram" }),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not start Telegram download.");
+      upsertJob(data);
+      toast("Telegram download started", "ok");
+      dom.tgUrlInput.value = "";
+      dom.clearTgUrlBtn?.classList.add("hidden");
+      dom.liveDock.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      showAlert(err.message || "Could not start Telegram download.");
+    } finally {
+      dom.startTgDownloadBtn.disabled = false;
+    }
+  }
+
   async function probeDirectFileUrl() {
     const url = (dom.fileUrlInput?.value || "").trim();
     if (!url) {
@@ -578,14 +662,16 @@
     dom.probeFileBtn.querySelector(".btn-label").textContent = "Probing…";
     dom.probeFileBtn.querySelector(".spinner").classList.remove("hidden");
     try {
+      const payload = { url };
+      const refVal = (dom.fileRefererInput?.value || "").trim();
+      const cookieVal = (dom.fileCookieInput?.value || "").trim();
+      if (refVal) payload.referer = refVal;
+      if (cookieVal) payload.cookie = cookieVal;
+
       const res = await fetch("/api/probe-file", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url,
-          referer: (dom.fileRefererInput?.value || "").trim() || null,
-          cookie: (dom.fileCookieInput?.value || "").trim() || null,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Could not probe file URL.");
@@ -596,7 +682,7 @@
       dom.fileProbeResume.textContent = data.resumable ? "16× Pause & Resume supported" : "Single-stream download";
       dom.fileProbeCard.classList.remove("hidden");
       if (data.is_direct_file === false) {
-        showAlert("This URL looks like a web page (HTML) rather than a direct file download. You can still try Social & TG mode or download anyway.");
+        showAlert("This URL looks like a web page (HTML) rather than a direct file download. Try Social mode or copy the actual file link.");
       }
     } catch (err) {
       showAlert(err.message || "Could not probe file URL.");
@@ -624,32 +710,34 @@
       }
     }
     hideAlert();
-    const customName = (dom.fileCustomNameInput?.value || "").trim() || null;
-    const referer = (dom.fileRefererInput?.value || "").trim() || null;
-    const cookie = (dom.fileCookieInput?.value || "").trim() || null;
+    const customName = (dom.fileCustomNameInput?.value || "").trim();
+    const referer = (dom.fileRefererInput?.value || "").trim();
+    const cookie = (dom.fileCookieInput?.value || "").trim();
     const probed = state.probedFile && state.probedFile.url === url ? state.probedFile : null;
 
     dom.startFileDownloadBtn.disabled = true;
     try {
+      const payload = {
+        url,
+        mode: "file",
+        quality: "best",
+        container: probed?.ext || "file",
+        platform_hint: "file",
+        title_hint: customName || probed?.filename || deriveInitialTitle(url, { key: "file", label: "Direct File" }),
+      };
+      if (customName) payload.custom_filename = customName;
+      if (referer) payload.referer = referer;
+      if (cookie) payload.cookie = cookie;
+
       const res = await fetch("/api/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url,
-          mode: "file",
-          quality: "best",
-          container: probed?.ext || "bin",
-          custom_filename: customName,
-          referer,
-          cookie,
-          platform_hint: "file",
-          title_hint: customName || probed?.filename || url,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Could not start file download.");
       upsertJob(data);
-      toast(`16× File download started: ${data.title}`, "ok");
+      toast(`File download started: ${data.title}`, "ok");
       dom.fileUrlInput.value = "";
       dom.clearFileUrlBtn.classList.add("hidden");
       dom.fileProbeCard.classList.add("hidden");
@@ -698,7 +786,7 @@
       if (dom.appVerLabel && data.app_version) {
         dom.appVerLabel.textContent = `v${data.app_version}`;
       }
-      dom.footerVersion.textContent = `v${data.app_version || "3.0.0"} · yt-dlp ${data.yt_dlp_version} · ${data.aria2c_available ? "aria2c 16× · " : ""}ffmpeg ${data.ffmpeg_available ? "ready" : "missing"}`;
+      dom.footerVersion.textContent = `v${data.app_version || "3.1.0"} · yt-dlp ${data.yt_dlp_version} · ${data.aria2c_available ? "aria2c 16× · " : ""}ffmpeg ${data.ffmpeg_available ? "ready" : "missing"}`;
 
       const apkLink = document.getElementById("apkDownloadLink");
       if (apkLink) {
@@ -1346,19 +1434,33 @@
       </svg>`;
   }
 
+  function cleanDisplayTitle(raw, fallback = "Media") {
+    const t = String(raw ?? "").trim();
+    if (!t || t.toLowerCase() === "null" || t.toLowerCase() === "undefined") return fallback;
+    return t;
+  }
+
+  function buildThumbPlaceholder(platformKey, labelText, isVault = false) {
+    const icon = PLATFORM_ICONS[platformKey] || PLATFORM_ICONS.generic;
+    const cls = isVault ? "vault-thumb-placeholder" : "job-thumb-placeholder";
+    return `<div class="${cls}">${icon}<span>${escapeHtml(labelText || "MEDIA")}</span></div>`;
+  }
+
   function renderJobCardHtml(job) {
     const isActive = ["queued", "inspecting", "downloading", "processing"].includes(job.status);
     const isPaused = job.status === "paused";
     const isDone = job.status === "completed";
     const isErr = job.status === "failed" || job.status === "cancelled";
     const isFileJob = job.mode === "file";
+    const safeTitle = cleanDisplayTitle(job.title, cleanDisplayTitle(job.filename, isFileJob ? "File Download" : "Media Download"));
 
     const fillClass = isDone ? "done" : isPaused ? "paused" : isErr ? "error" : "";
     const stageClass = isDone ? "ok" : isErr ? "err" : "";
     const pct = Math.min(100, Math.max(0, job.progress || 0));
 
+    const badgeExt = cleanDisplayTitle(job.container, isFileJob ? "FILE" : "MP4").toUpperCase();
     const badges = [
-      `<span class="tag mono">${escapeHtml((job.container || (isFileJob ? "FILE" : "")).toUpperCase())}</span>`,
+      `<span class="tag mono">${escapeHtml(badgeExt)}</span>`,
     ];
     if (job.trim_range && job.trim_range.length === 2) {
       badges.push(`<span class="tag mono">${formatTime(job.trim_range[0])}–${formatTime(job.trim_range[1])}</span>`);
@@ -1370,11 +1472,12 @@
     if (isDone && job.filesize) metaParts.push(`<span class="mono">${formatBytes(job.filesize)}</span>`);
     if (job.error) metaParts.push(`<span class="job-stage err">${escapeHtml(job.error)}</span>`);
 
+    const platKey = isFileJob ? "file" : (job.platform || "generic");
+    const placeholderLabel = isFileJob ? badgeExt : (job.platform_label || badgeExt).slice(0, 8);
+    const placeholderHtml = buildThumbPlaceholder(platKey, placeholderLabel, false);
     const thumbHtml = job.thumbnail
-      ? `<img src="${escapeHtml(job.thumbnail)}" alt="" loading="lazy" />`
-      : isFileJob
-        ? `<div class="job-file-thumb">${PLATFORM_ICONS.file}</div>`
-        : "";
+      ? `<img src="${escapeHtml(job.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';" />${placeholderHtml.replace('class="job-thumb-placeholder"', 'class="job-thumb-placeholder" style="display:none"')}`
+      : placeholderHtml;
 
     let actionsHtml = "";
     if (isActive) {
@@ -1411,7 +1514,7 @@
         <div class="job-thumb">${thumbHtml}</div>
         <div class="job-main">
           <div class="job-top-line">
-            <h3 class="job-title" title="${escapeHtml(job.title)}">${escapeHtml(job.title)}</h3>
+            <h3 class="job-title" title="${escapeHtml(safeTitle)}">${escapeHtml(safeTitle)}</h3>
             ${badges.join("")}
           </div>
           <div class="job-progress-row">
@@ -1548,6 +1651,7 @@
     dom.vaultGrid.innerHTML = items
       .map((item) => {
         const isFile = item.media_type === "file";
+        const safeItemTitle = cleanDisplayTitle(item.title, cleanDisplayTitle(item.filename, "Saved File"));
         const thumbSrc =
           item.media_type === "gif"
             ? `/api/library/${item.id}/stream`
@@ -1556,7 +1660,8 @@
           item.duration != null && !isFile
             ? `<span class="vault-badge-dark vault-dur mono">${formatTime(item.duration)}</span>`
             : "";
-        const thumbBody = isFile
+        const vaultPlaceholder = buildThumbPlaceholder(item.platform || "generic", (item.ext || item.platform_label || "MEDIA").toUpperCase(), true);
+        const thumbBody = isFile && !thumbSrc
           ? `
             <div class="vault-file-thumb">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -1566,17 +1671,19 @@
               <span class="vault-file-ext">.${escapeHtml(item.ext || "file")}</span>
             </div>`
           : `
-            ${thumbSrc ? `<img src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(item.title)}" loading="lazy" />` : ""}
+            ${thumbSrc
+              ? `<img src="${escapeHtml(thumbSrc)}" alt="${escapeHtml(safeItemTitle)}" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';" />${vaultPlaceholder.replace('class="vault-thumb-placeholder"', 'class="vault-thumb-placeholder" style="display:none"')}`
+              : vaultPlaceholder}
             <div class="vault-badges-tl">
               <span class="vault-badge-dark mono">${escapeHtml(item.ext)}</span>
               ${item.quality ? `<span class="vault-badge-dark mono">${escapeHtml(item.quality)}</span>` : ""}
             </div>
             ${durBadge}
-            <div class="play-hover-pill">
+            ${!isFile ? `<div class="play-hover-pill">
               <span class="play-circle">
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><polygon points="7 4 20 12 7 20 7 4"/></svg>
               </span>
-            </div>`;
+            </div>` : ""}`;
 
         const primaryAction = isFile
           ? state.isAndroid
@@ -1590,7 +1697,7 @@
               ${thumbBody}
             </div>
             <div class="vault-body">
-              <h3 class="vault-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h3>
+              <h3 class="vault-title" title="${escapeHtml(safeItemTitle)}">${escapeHtml(safeItemTitle)}</h3>
               <div class="vault-meta mono">
                 <span>${escapeHtml(item.platform_label)}</span>
                 <span>·</span>
@@ -1815,10 +1922,29 @@
   }
 
   function renderTelegramAuthState(st) {
-    if (!dom.tgStatusBadge) return;
     const connected = Boolean(st?.connected);
     const avail = st?.telethon_available !== false;
+    const who = st?.username ? `${st.user_name || "Connected"} (@${st.username})` : st?.user_name || "Connected";
 
+    // Sync dedicated Telegram tab banner
+    if (dom.tgTabBadge && dom.tgTabStatusText && dom.tgTabConnectBtn) {
+      dom.tgTabBadge.classList.toggle("tag-ok", connected);
+      if (connected) {
+        dom.tgTabBadge.textContent = st?.username ? `Connected · @${st.username}` : "Connected";
+        dom.tgTabStatusText.textContent = `Signed in as ${who}. Private chats, channels & large files (up to 2 GB) are unlocked.`;
+        dom.tgTabConnectBtn.textContent = "Manage";
+      } else if (!avail) {
+        dom.tgTabBadge.textContent = "Public Ready";
+        dom.tgTabStatusText.textContent = "Public channel posts (t.me/channel/123) work instantly without login.";
+        dom.tgTabConnectBtn.textContent = "Settings";
+      } else {
+        dom.tgTabBadge.textContent = "Public Ready";
+        dom.tgTabStatusText.textContent = "Public posts work instantly. Connect your Telegram account for private chats & large files (up to 2 GB).";
+        dom.tgTabConnectBtn.textContent = "Connect Account";
+      }
+    }
+
+    if (!dom.tgStatusBadge) return;
     dom.tgStatusBadge.classList.toggle("tag-ok", connected);
     if (!avail) {
       dom.tgStatusBadge.textContent = "Unavailable";
@@ -1832,7 +1958,6 @@
     }
 
     if (connected) {
-      const who = st.username ? `${st.user_name || "Connected"} (@${st.username})` : st.user_name || "Connected";
       dom.tgStatusBadge.textContent = "Connected";
       dom.tgStatusDetail.textContent = `Signed in locally as ${who}${st.phone_masked ? ` · ${st.phone_masked}` : ""}. Private chats & large files (up to 2 GB) are ready.`;
       dom.tgStatusDetail.classList.remove("hidden");
@@ -2019,7 +2144,7 @@
         dom.installAppUpdateBtn.classList.remove("hidden");
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.0.0"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.1.0"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2150,12 +2275,64 @@
     if (dom.installAppUpdateBtn) dom.installAppUpdateBtn.addEventListener("click", installAppUpdate);
     if (dom.updateYtDlpBtn) dom.updateYtDlpBtn.addEventListener("click", updateYtDlpEngine);
 
-    // 3-mode capture switcher: Social & TG / File Manager / Batch
+    // 4-mode capture switcher: Social / Telegram / Files / Batch
     dom.btnSingleMode.addEventListener("click", () => switchInputMode("single"));
+    if (dom.btnTelegramMode) {
+      dom.btnTelegramMode.addEventListener("click", () => switchInputMode("telegram"));
+    }
     if (dom.btnFileMode) {
       dom.btnFileMode.addEventListener("click", () => switchInputMode("file"));
     }
     dom.btnBatchMode.addEventListener("click", () => switchInputMode("batch"));
+
+    // Dedicated Telegram form
+    if (dom.tgUrlInput) {
+      dom.tgUrlInput.addEventListener("input", () => {
+        const val = dom.tgUrlInput.value.trim();
+        dom.clearTgUrlBtn?.classList.toggle("hidden", !val);
+        if (val) schedulePrewarm(val);
+      });
+    }
+    if (dom.clearTgUrlBtn) {
+      dom.clearTgUrlBtn.addEventListener("click", () => {
+        dom.tgUrlInput.value = "";
+        dom.clearTgUrlBtn.classList.add("hidden");
+        hideAlert();
+        dom.tgUrlInput.focus();
+      });
+    }
+    if (dom.tgTabConnectBtn) {
+      dom.tgTabConnectBtn.addEventListener("click", openSettingsModal);
+    }
+    if (dom.pasteTgBtn) {
+      dom.pasteTgBtn.addEventListener("click", async () => {
+        const text = await readClipboardText();
+        if (text) {
+          dom.tgUrlInput.value = text;
+          dom.clearTgUrlBtn?.classList.remove("hidden");
+          hideAlert();
+          schedulePrewarm(text);
+          toast("Telegram link pasted");
+        } else {
+          dom.tgUrlInput?.focus();
+          toast("Clipboard is empty or paste manually.");
+        }
+      });
+    }
+    if (dom.inspectTgBtn) {
+      dom.inspectTgBtn.addEventListener("click", () => {
+        const u = (dom.tgUrlInput?.value || "").trim();
+        if (!u) {
+          showAlert("Paste a Telegram post link (t.me/channel/123 or t.me/c/…) to inspect.");
+          dom.tgUrlInput?.focus();
+          return;
+        }
+        inspectUrl(u);
+      });
+    }
+    if (dom.telegramForm) {
+      dom.telegramForm.addEventListener("submit", startTelegramDownload);
+    }
 
     // Single URL dropbar
     dom.urlInput.addEventListener("input", () => updatePlatformChip(dom.urlInput.value));
@@ -2390,7 +2567,10 @@
         e.preventDefault();
         switchView("capture");
         if (state.inputMode === "batch") dom.batchTextarea.focus();
-        else if (state.inputMode === "file" && dom.fileUrlInput) {
+        else if (state.inputMode === "telegram" && dom.tgUrlInput) {
+          dom.tgUrlInput.focus();
+          dom.tgUrlInput.select();
+        } else if (state.inputMode === "file" && dom.fileUrlInput) {
           dom.fileUrlInput.focus();
           dom.fileUrlInput.select();
         } else {
@@ -2432,7 +2612,13 @@
         .find((s) => /^(https?:\/\/|tg:\/\/)/i.test(s));
       if (firstLine) {
         switchView("capture");
-        if (DIRECT_FILE_EXT_RE.test(firstLine)) {
+        const plat = detectClientPlatform(firstLine);
+        if (plat.key === "telegram") {
+          switchInputMode("telegram");
+          dom.tgUrlInput.value = firstLine;
+          dom.clearTgUrlBtn?.classList.remove("hidden");
+          schedulePrewarm(firstLine);
+        } else if (DIRECT_FILE_EXT_RE.test(firstLine)) {
           switchInputMode("file");
           dom.fileUrlInput.value = firstLine;
           dom.clearFileUrlBtn.classList.remove("hidden");
@@ -2486,6 +2672,7 @@
     bindEvents();
     loadHealth();
     loadSamples();
+    loadTelegramStatus();
     loadInitialState();
     connectSSE();
 
@@ -2493,7 +2680,14 @@
       if (!sharedText || !String(sharedText).trim()) return;
       const cleaned = String(sharedText).trim();
       switchView("capture");
-      if (DIRECT_FILE_EXT_RE.test(cleaned)) {
+      const plat = detectClientPlatform(cleaned);
+      if (plat.key === "telegram") {
+        switchInputMode("telegram");
+        dom.tgUrlInput.value = cleaned;
+        dom.clearTgUrlBtn?.classList.remove("hidden");
+        schedulePrewarm(cleaned);
+        toast("Telegram link received — tap Download Telegram");
+      } else if (DIRECT_FILE_EXT_RE.test(cleaned)) {
         switchInputMode("file");
         dom.fileUrlInput.value = cleaned;
         dom.clearFileUrlBtn.classList.remove("hidden");

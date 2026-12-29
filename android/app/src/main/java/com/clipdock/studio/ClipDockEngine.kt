@@ -405,6 +405,45 @@ class ClipDockEngine(private val context: Context) {
         return JSONObject().put("warmed", true).put("queued", true)
     }
 
+    private fun JSONObject.optClean(key: String, fallback: String = ""): String {
+        if (!has(key) || isNull(key)) return fallback
+        val v = optString(key, "").trim()
+        return if (v.isEmpty() || v.equals("null", ignoreCase = true)) fallback else v
+    }
+
+    private fun normalizeDirectFileUrl(rawUrl: String): String {
+        val url = rawUrl.trim()
+        // Convert Google Drive share links -> direct usercontent download URL
+        val driveFileRe = Regex("https?://drive\\.google\\.com/file/d/([A-Za-z0-9_-]+)")
+        driveFileRe.find(url)?.groupValues?.get(1)?.let { id ->
+            return "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+        }
+        val driveOpenRe = Regex("https?://drive\\.google\\.com/(?:open|uc)\\?.*[?&]?id=([A-Za-z0-9_-]+)")
+        driveOpenRe.find(url)?.groupValues?.get(1)?.let { id ->
+            if (!url.contains("drive.usercontent.google.com")) {
+                return "https://drive.usercontent.google.com/download?id=$id&export=download&confirm=t"
+            }
+        }
+        // Convert Dropbox ?dl=0 share links -> direct download ?dl=1
+        if (url.contains("dropbox.com/", ignoreCase = true)) {
+            return when {
+                url.contains("dl=0") -> url.replace("dl=0", "dl=1")
+                url.contains("dl=1") -> url
+                url.contains("?") -> "$url&dl=1"
+                else -> "$url?dl=1"
+            }
+        }
+        return url
+    }
+
+    private fun isSignedOrSingleUseUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return listOf(
+            "token=", "sig=", "signature=", "expires=", "x-amz-", "x-goog-",
+            "auth=", "hdnea=", "policy=", "key-pair-id=", "se=", "sp=", "rscd="
+        ).any { low.contains(it) }
+    }
+
     /**
      * Fast pure-Kotlin HTTP HEAD / Range probe (~150ms) for any website file URL.
      * Enforces SSRF protection on every redirect hop and extracts real filename, size, MIME, and resumability.
@@ -415,27 +454,32 @@ class ClipDockEngine(private val context: Context) {
         userAgent: String? = null,
         cookie: String? = null
     ): JSONObject {
-        var currentUrl = extractAndValidateUrl(rawUrl)
+        var currentUrl = normalizeDirectFileUrl(extractAndValidateUrl(rawUrl))
         if (currentUrl.lowercase().startsWith("tg://")) {
             throw IllegalArgumentException("Telegram links use the built-in Telegram downloader, not Direct File mode.")
         }
-        val ua = userAgent?.takeIf { it.isNotBlank() }
+        val cleanRef = referer?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val cleanCookie = cookie?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val ua = userAgent?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
             ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         var finalConn: HttpURLConnection? = null
-        var method = "HEAD"
+        // Presigned S3/CDN URLs are often signed only for GET — start with GET Range=0-0 for signed URLs!
+        var method = if (isSignedOrSingleUseUrl(currentUrl)) "GET" else "HEAD"
         var redirects = 0
         try {
-            while (redirects < 6) {
+            while (redirects < 10) {
                 extractAndValidateUrl(currentUrl)
                 val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = method
                     instanceFollowRedirects = false
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
+                    connectTimeout = 12_000
+                    readTimeout = 12_000
                     setRequestProperty("User-Agent", ua)
-                    if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-                    if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    if (cleanRef != null) setRequestProperty("Referer", cleanRef)
+                    if (cleanCookie != null) setRequestProperty("Cookie", cleanCookie)
                     if (method == "GET") setRequestProperty("Range", "bytes=0-0")
                 }
                 val code = conn.responseCode
@@ -447,7 +491,7 @@ class ClipDockEngine(private val context: Context) {
                     redirects++
                     continue
                 }
-                if (method == "HEAD" && (code == 405 || code == 403 || code == 501 || code == 400)) {
+                if (method == "HEAD" && code in listOf(400, 401, 403, 405, 410, 501)) {
                     conn.disconnect()
                     method = "GET"
                     continue
@@ -993,29 +1037,39 @@ class ClipDockEngine(private val context: Context) {
     }
 
     fun enqueueDownload(req: JSONObject): JSONObject {
-        val rawUrl = req.optString("url")
+        val rawUrl = req.optClean("url")
         val url = extractAndValidateUrl(rawUrl)
         req.put("url", url)
 
         val (detectedPlatform, detectedLabel) = detectPlatform(url)
-        val requestedMode = req.optString("mode", "video")
+        val requestedMode = req.optClean("mode", "video")
         val autoDirectFile = requestedMode == "file" || (detectedPlatform == "file" && requestedMode == "video")
         val mode = if (autoDirectFile) "file" else requestedMode
         req.put("mode", mode)
 
-        val platform = if (mode == "file") "file" else req.optString("platform_hint").ifEmpty { detectedPlatform }
+        val platform = if (mode == "file") "file" else req.optClean("platform_hint").ifEmpty { detectedPlatform }
         val platformLabel = if (mode == "file") "Direct File" else detectedLabel
-        val quality = if (mode == "file") "original" else req.optString("quality", "best")
+        val quality = if (mode == "file") "original" else req.optClean("quality", "best")
+        val cleanCustomName = req.optClean("custom_filename")
+        val cleanTitleHint = req.optClean("title_hint")
         val container = if (mode == "file") {
-            val customFn = req.optString("custom_filename").ifEmpty { req.optString("title_hint") }
-            val extFromName = customFn.substringAfterLast('.', "").lowercase()
+            val hintName = cleanCustomName.ifEmpty {
+                cleanTitleHint.takeIf { !it.startsWith("http") } ?: extractFilenameFromHeadersOrUrl("", url, "application/octet-stream")
+            }
+            val extFromName = hintName.substringAfterLast('.', "").lowercase()
             if (extFromName.length in 1..6 && extFromName.all { it.isLetterOrDigit() }) extFromName else "file"
         } else {
-            resolveOutputExt(mode, req.optString("container", "mp4"))
+            resolveOutputExt(mode, req.optClean("container", "mp4"))
         }
 
         val jobId = UUID.randomUUID().toString().replace("-", "").take(12)
-        val title = req.optString("custom_filename").ifEmpty { req.optString("title_hint").ifEmpty { url } }
+        val initialTitle = when {
+            cleanCustomName.isNotEmpty() -> cleanCustomName
+            cleanTitleHint.isNotEmpty() && !cleanTitleHint.startsWith("http") && !cleanTitleHint.startsWith("tg://") -> cleanTitleHint
+            mode == "file" -> extractFilenameFromHeadersOrUrl("", url, "application/octet-stream")
+            else -> "$platformLabel · Fetching title…"
+        }
+        val cleanThumbHint = req.optClean("thumbnail_hint")
         val nowSec = System.currentTimeMillis() / 1000.0
 
         val trimRange = JSONArray()
@@ -1032,10 +1086,10 @@ class ClipDockEngine(private val context: Context) {
         val job = JSONObject()
             .put("job_id", jobId)
             .put("url", url)
-            .put("title", title)
+            .put("title", initialTitle)
             .put("platform", platform)
             .put("platform_label", platformLabel)
-            .put("thumbnail", req.optString("thumbnail_hint").ifEmpty { JSONObject.NULL })
+            .put("thumbnail", if (cleanThumbHint.startsWith("http") || cleanThumbHint.startsWith("/api/")) cleanThumbHint else JSONObject.NULL)
             .put("mode", mode)
             .put("quality", quality)
             .put("container", container)
@@ -1161,31 +1215,37 @@ class ClipDockEngine(private val context: Context) {
             val workDir = File(downloadsDir, ".work_$jobId").apply { mkdirs() }
             var keepWorkDirForResume = false
             try {
-                val rawUrl = req.optString("url")
-                val referer = req.optString("referer").takeIf { it.isNotBlank() }
-                val userAgent = req.optString("user_agent").takeIf { it.isNotBlank() }
-                val cookie = req.optString("cookie").takeIf { it.isNotBlank() }
-                val customFilename = req.optString("custom_filename").takeIf { it.isNotBlank() }
+                val rawUrl = normalizeDirectFileUrl(req.optClean("url"))
+                val referer = req.optClean("referer").takeIf { it.isNotEmpty() }
+                val defaultUa = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                val userAgent = req.optClean("user_agent").ifEmpty { defaultUa }
+                val cookie = req.optClean("cookie").takeIf { it.isNotEmpty() }
+                val customFilename = req.optClean("custom_filename").takeIf { it.isNotEmpty() }
 
-                job.put("status", "inspecting").put("stage_label", "Connecting (16× Turbo)")
+                job.put("status", "inspecting").put("stage_label", "Connecting…")
                 emitJob(job)
-                updateNotification(jobId, job.optString("title"), 0, "Connecting to file server...")
+                updateNotification(jobId, job.optClean("title", "File"), 0, "Connecting to file server...")
 
-                // Fast ~150ms probe to resolve final URL, real Content-Disposition filename, and exact size
+                // Fast probe to resolve final URL, real Content-Disposition filename, resumability, and exact size
                 val probe = try {
                     probeDirectFile(rawUrl, referer, userAgent, cookie)
                 } catch (_: Exception) {
-                    JSONObject().put("url", rawUrl).put("filename", customFilename ?: extractFilenameFromHeadersOrUrl("", rawUrl, "application/octet-stream"))
+                    JSONObject()
+                        .put("url", rawUrl)
+                        .put("filename", customFilename ?: extractFilenameFromHeadersOrUrl("", rawUrl, "application/octet-stream"))
+                        .put("resumable", !isSignedOrSingleUseUrl(rawUrl))
                 }
 
-                val targetUrl = probe.optString("url", rawUrl)
-                val resolvedName = sanitizeFullFilename(customFilename ?: probe.optString("filename", "download.bin"))
+                val targetUrl = probe.optClean("url", rawUrl)
+                val resolvedName = sanitizeFullFilename(customFilename ?: probe.optClean("filename", "download.bin"))
                 val ext = resolvedName.substringAfterLast('.', "bin").lowercase().ifEmpty { "bin" }
                 val totalExpected = if (probe.has("filesize") && !probe.isNull("filesize")) probe.optLong("filesize", 0L) else 0L
+                val serverResumable = probe.optBoolean("resumable", true)
+                val signedSingleUse = isSignedOrSingleUseUrl(targetUrl) || isSignedOrSingleUseUrl(rawUrl)
 
                 job.put("title", resolvedName)
                     .put("container", ext)
-                    .put("resumable", true)
+                    .put("resumable", serverResumable)
                 if (totalExpected > 0L) job.put("total_bytes", totalExpected)
                 emitJob(job)
 
@@ -1194,11 +1254,11 @@ class ClipDockEngine(private val context: Context) {
                 val speedHist = mutableListOf<Double>()
                 var lastEmitMs = 0L
 
-                // Try native 16-connection libaria2c.so first (instant < 0.2s start + byte-exact resume via .aria2)
+                // Use 16x aria2c only when server supports ranges and URL is not a single-use signed token
                 val aria2Bin = findBundledBinary("libaria2c.so", "youtubedl-android/packages/aria2c/usr/bin/aria2c")
                 var downloadedOk = false
 
-                if (aria2Bin != null && aria2cReady) {
+                if (aria2Bin != null && aria2cReady && serverResumable && !signedSingleUse) {
                     val caFile = File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/etc/tls/cert.pem")
                     val cmd = mutableListOf(
                         aria2Bin.absolutePath,
@@ -1212,16 +1272,17 @@ class ClipDockEngine(private val context: Context) {
                         "--summary-interval=1",
                         "--console-log-level=notice",
                         "--download-result=hide",
+                        "--user-agent=$userAgent",
+                        "--header", "Accept: */*",
                         "-x", "16",
                         "-s", "16",
                         "-j", "16",
                         "-k", "1M",
-                        "--max-tries=5",
-                        "--retry-wait=2"
+                        "--max-tries=4",
+                        "--retry-wait=1"
                     )
                     if (caFile.exists()) cmd.add("--ca-certificate=${caFile.absolutePath}")
                     if (!referer.isNullOrBlank()) cmd.add("--referer=$referer")
-                    if (!userAgent.isNullOrBlank()) cmd.add("--user-agent=$userAgent")
                     if (!cookie.isNullOrBlank()) {
                         cmd.add("--header")
                         cmd.add("Cookie: $cookie")
@@ -1286,11 +1347,16 @@ class ClipDockEngine(private val context: Context) {
                         return@withPermit
                     }
                     downloadedOk = (code == 0 && partFile.exists() && partFile.length() > 0L)
+                    if (!downloadedOk) {
+                        File(workDir, "$partName.aria2").delete()
+                        partFile.delete()
+                    }
                 }
 
-                // Fallback: Pure-Kotlin Resumable HTTP Streaming Downloader (handles strict single-connection servers!)
+                // Pure-Kotlin Resumable HTTP Streaming Downloader (handles signed single-connection servers & cross-protocol redirects!)
                 if (!downloadedOk) {
-                    downloadDirectHttpStream(jobId, job, targetUrl, partFile, referer, userAgent, cookie, speedHist)
+                    val streamUrl = if (signedSingleUse) rawUrl else targetUrl
+                    downloadDirectHttpStream(jobId, job, streamUrl, partFile, referer, userAgent, cookie, speedHist)
                     if (pauseFlags[jobId] == true) {
                         keepWorkDirForResume = true
                         return@withPermit
@@ -1305,25 +1371,44 @@ class ClipDockEngine(private val context: Context) {
                     throw IllegalStateException("Downloaded file was empty.")
                 }
 
-                val stem = sanitizeFilename(resolvedName.substringBeforeLast('.', resolvedName))
-                val finalName = uniqueFilename(stem, ext)
+                val updatedTitle = job.optClean("title", resolvedName)
+                val finalExt = updatedTitle.substringAfterLast('.', ext).lowercase().ifEmpty { ext }
+                val stem = sanitizeFilename(updatedTitle.substringBeforeLast('.', updatedTitle))
+                val finalName = uniqueFilename(stem, finalExt)
                 val finalFile = File(downloadsDir, finalName)
                 if (!partFile.renameTo(finalFile)) {
                     partFile.copyTo(finalFile, overwrite = true)
                 }
 
-                exportToPublicDownloads(finalFile, ext)
+                exportToPublicDownloads(finalFile, finalExt)
 
-                val mediaType = when (ext) {
+                val mediaType = when (finalExt) {
                     "gif" -> "gif"
                     in listOf("mp4", "mkv", "webm", "mov", "avi") -> "video"
                     in listOf("mp3", "m4a", "flac", "opus", "wav", "ogg") -> "audio"
                     else -> "file"
                 }
 
+                // Generate real thumbnail for direct video or image files
+                val localThumbUrl: String? = when {
+                    mediaType == "video" -> extractVideoThumbnailFrame(jobId, finalFile)
+                    finalExt in listOf("jpg", "jpeg", "png", "webp") -> {
+                        try {
+                            val t = File(thumbsDir, "$jobId.$finalExt")
+                            finalFile.copyTo(t, overwrite = true)
+                            "/api/thumbs/${t.name}"
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+
                 val doneTime = System.currentTimeMillis() / 1000.0
                 job.put("status", "completed")
                     .put("progress", 100.0)
+                    .put("title", finalName)
+                    .put("container", finalExt)
                     .put("stage_label", "Saved to Downloads/ClipDock")
                     .put("completed_at", doneTime)
                     .put("filename", finalName)
@@ -1332,6 +1417,7 @@ class ClipDockEngine(private val context: Context) {
                     .put("total_bytes", finalFile.length())
                     .put("speed_text", "")
                     .put("eta_seconds", 0)
+                if (localThumbUrl != null) job.put("thumbnail", localThumbUrl)
                 emitJob(job)
                 updateNotification(jobId, finalName, 100, "Saved to Downloads/ClipDock", finished = true)
 
@@ -1340,15 +1426,15 @@ class ClipDockEngine(private val context: Context) {
                     .put("title", finalName)
                     .put("filename", finalName)
                     .put("media_type", mediaType)
-                    .put("ext", ext)
+                    .put("ext", finalExt)
                     .put("filesize", finalFile.length())
                     .put("duration", JSONObject.NULL)
                     .put("platform", "file")
                     .put("platform_label", "Direct File")
                     .put("source_url", targetUrl)
-                    .put("thumbnail_url", JSONObject.NULL)
+                    .put("thumbnail_url", localThumbUrl ?: JSONObject.NULL)
                     .put("created_at", doneTime)
-                    .put("quality", ext.uppercase())
+                    .put("quality", finalExt.uppercase())
                     .put("trim_range", JSONObject.NULL)
 
                 library.add(0, libItem)
@@ -1382,35 +1468,69 @@ class ClipDockEngine(private val context: Context) {
         speedHist: MutableList<Double>
     ) {
         val existingBytes = if (destFile.exists()) destFile.length() else 0L
-        val ua = userAgent?.takeIf { it.isNotBlank() }
+        val cleanRef = referer?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val cleanCookie = cookie?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        val ua = userAgent?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
             ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-        val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            setRequestProperty("User-Agent", ua)
-            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-            if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
-            if (existingBytes > 0L) setRequestProperty("Range", "bytes=$existingBytes-")
+        var currentUrl = targetUrl
+        var conn: HttpURLConnection? = null
+        var redirects = 0
+        while (redirects < 10) {
+            extractAndValidateUrl(currentUrl)
+            val attempt = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                setRequestProperty("User-Agent", ua)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                if (cleanRef != null) setRequestProperty("Referer", cleanRef)
+                if (cleanCookie != null) setRequestProperty("Cookie", cleanCookie)
+                if (existingBytes > 0L) setRequestProperty("Range", "bytes=$existingBytes-")
+            }
+            val code = attempt.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = attempt.getHeaderField("Location")
+                attempt.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("Redirect missing Location header.")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                redirects++
+                continue
+            }
+            conn = attempt
+            break
         }
 
-        val code = conn.responseCode
+        val activeConn = conn ?: throw IllegalStateException("Too many redirects while downloading file.")
+        val code = activeConn.responseCode
         if (code !in 200..299 && code != 206) {
-            conn.disconnect()
-            throw IllegalStateException("File server returned HTTP $code.")
+            activeConn.disconnect()
+            val hint = when (code) {
+                401, 403 -> "File server returned HTTP $code (link may require login or a valid Cookie/Referer header)."
+                410 -> "File server returned HTTP 410 (this temporary download link has expired — copy a fresh link)."
+                else -> "File server returned HTTP $code."
+            }
+            throw IllegalStateException(hint)
+        }
+
+        val cdisp = activeConn.getHeaderField("Content-Disposition") ?: ""
+        val ctype = (activeConn.getHeaderField("Content-Type") ?: "application/octet-stream").substringBefore(";").trim().lowercase()
+        if (cdisp.isNotBlank() && job.optClean("title").endsWith(".bin")) {
+            val betterName = extractFilenameFromHeadersOrUrl(cdisp, currentUrl, ctype)
+            if (betterName.isNotBlank()) job.put("title", betterName)
         }
 
         val append = (code == 206 && existingBytes > 0L)
         val startOffset = if (append) existingBytes else 0L
-        val contentLen = conn.contentLengthLong
+        val contentLen = activeConn.contentLengthLong
         val totalBytes = if (contentLen > 0L) startOffset + contentLen else job.optLong("total_bytes", 0L)
 
         val startMs = System.currentTimeMillis()
         var lastEmitMs = 0L
         var downloaded = startOffset
 
-        conn.inputStream.use { input ->
+        activeConn.inputStream.use { input ->
             FileOutputStream(destFile, append).use { out ->
                 val buf = ByteArray(65536)
                 while (true) {
@@ -1443,12 +1563,12 @@ class ClipDockEngine(private val context: Context) {
                             .put("speed_history", arr)
                             .put("eta_seconds", if (eta >= 0L) eta else JSONObject.NULL)
                         emitJob(job)
-                        updateNotification(jobId, job.optString("title"), pct.toInt(), "Downloading $speedText")
+                        updateNotification(jobId, job.optClean("title", "File"), pct.toInt(), "Downloading $speedText")
                     }
                 }
             }
         }
-        conn.disconnect()
+        activeConn.disconnect()
     }
 
     // ------------------------------------------------------------------
@@ -1470,27 +1590,33 @@ class ClipDockEngine(private val context: Context) {
 
             val workDir = File(downloadsDir, ".work_$jobId").apply { mkdirs() }
             try {
-                val url = req.optString("url")
-                val mode = req.optString("mode", "video")
-                val quality = req.optString("quality", "best")
-                val requestedExt = resolveOutputExt(mode, req.optString("container", "mp4"))
-                val bitrate = req.optString("audio_bitrate", "192")
+                val url = req.optClean("url")
+                val mode = req.optClean("mode", "video")
+                val quality = req.optClean("quality", "best")
+                val requestedExt = resolveOutputExt(mode, req.optClean("container", "mp4"))
+                val bitrate = req.optClean("audio_bitrate", "192")
                 val embedMeta = req.optBoolean("embed_metadata", true)
                 val embedThumb = req.optBoolean("embed_thumbnail", true)
                 val normalizeAudio = req.optBoolean("normalize_audio", false)
-                val subLang = req.optString("subtitle_lang").takeIf { it.isNotEmpty() }
+                val subLang = req.optClean("subtitle_lang").takeIf { it.isNotEmpty() }
                 val hasStart = req.has("trim_start") && !req.isNull("trim_start")
                 val hasEnd = req.has("trim_end") && !req.isNull("trim_end")
                 val trimStart = if (hasStart) req.optDouble("trim_start", 0.0) else null
                 val trimEnd = if (hasEnd) req.optDouble("trim_end", 0.0) else null
                 val durationHint = req.optDouble("duration_hint", 0.0).let { if (it.isNaN()) 0.0 else it }
                 val hasTrim = (trimStart != null && trimStart > 0.0) || (trimEnd != null && trimEnd > 0.0)
-                val platformKey = job.optString("platform", detectPlatform(url).first)
+                val platformKey = job.optClean("platform", detectPlatform(url).first)
                 var appliedRemoteTrim = hasTrim && trimEnd != null && trimEnd > (trimStart ?: 0.0) && durationHint > 120.0
+
+                fun isPlaceholderTitle(t: String): Boolean {
+                    val s = t.trim()
+                    return s.isEmpty() || s.startsWith("http://") || s.startsWith("https://") ||
+                        s.startsWith("tg://") || s.endsWith("Fetching title…") || s.equals("null", ignoreCase = true)
+                }
 
                 job.put("status", "inspecting").put("stage_label", "Starting instant stream")
                 emitJob(job)
-                updateNotification(jobId, job.optString("title"), 0, "Starting stream...")
+                updateNotification(jobId, job.optClean("title", "ClipDock"), 0, "Starting stream...")
 
                 val speedHist = mutableListOf<Double>()
                 var lastEmitMs = 0L
@@ -1498,7 +1624,7 @@ class ClipDockEngine(private val context: Context) {
                 var srcFile: File? = null
 
                 // Primary ultra-fast path: Persistent Warm Python Worker (0.0s cold boot, prewarmed RAM cache, TikTok multi-host, Telegram!)
-                if (warmWorker.ensureStarted(waitTimeoutMs = 15_000L)) {
+                if (warmWorker.ensureStarted(waitTimeoutMs = 10_000L)) {
                     val useTurboAria2c = aria2cReady && !appliedRemoteTrim &&
                         platformKey !in listOf("youtube", "dailymotion", "tiktok", "instagram", "facebook", "telegram")
                     val rpcPayload = JSONObject()
@@ -1522,15 +1648,14 @@ class ClipDockEngine(private val context: Context) {
                             if (cancelFlags[jobId] == true) return@call
                             when (ev.optString("type")) {
                                 "meta" -> {
-                                    val t = ev.optString("title").trim()
-                                    val cur = job.optString("title").trim()
-                                    if (t.isNotEmpty() && (cur.isEmpty() || cur.startsWith("http") || cur.startsWith("tg://"))) {
+                                    val t = ev.optClean("title")
+                                    if (t.isNotEmpty() && isPlaceholderTitle(job.optClean("title"))) {
                                         job.put("title", t)
                                     }
-                                    val up = ev.optString("uploader").trim()
-                                    if (up.isNotEmpty() && req.optString("uploader_hint").isEmpty()) req.put("uploader_hint", up)
-                                    val th = ev.optString("thumbnail").trim()
-                                    if (th.startsWith("http") && !job.optString("thumbnail").startsWith("http")) job.put("thumbnail", th)
+                                    val up = ev.optClean("uploader")
+                                    if (up.isNotEmpty() && req.optClean("uploader_hint").isEmpty()) req.put("uploader_hint", up)
+                                    val th = ev.optClean("thumbnail")
+                                    if (th.startsWith("http") && !job.optClean("thumbnail").startsWith("http")) job.put("thumbnail", th)
                                     val d = ev.optDouble("duration", 0.0)
                                     if (!d.isNaN() && d > 0.0) job.put("duration", d)
                                     emitJob(job)
@@ -1539,7 +1664,7 @@ class ClipDockEngine(private val context: Context) {
                                     val now = System.currentTimeMillis()
                                     val rawPct = ev.optDouble("progress", -1.0)
                                     val scaled = if (rawPct >= 0.0) (rawPct.coerceIn(0.0, 100.0) * 0.86) else job.optDouble("progress", 0.0)
-                                    val speedStr = ev.optString("speed_text")
+                                    val speedStr = ev.optClean("speed_text")
                                     if (speedStr.isNotEmpty()) {
                                         job.put("speed_text", speedStr)
                                         val mbps = parseSpeedMbps(speedStr)
@@ -1553,7 +1678,7 @@ class ClipDockEngine(private val context: Context) {
                                     }
                                     if (ev.has("downloaded_bytes")) job.put("downloaded_bytes", ev.optLong("downloaded_bytes", 0L))
                                     if (ev.has("total_bytes") && !ev.isNull("total_bytes")) job.put("total_bytes", ev.optLong("total_bytes"))
-                                    val stage = ev.optString("stage_label", "Downloading stream")
+                                    val stage = ev.optClean("stage_label", "Downloading stream")
                                     val eta = if (ev.has("eta_seconds") && !ev.isNull("eta_seconds")) ev.optLong("eta_seconds") else -1L
 
                                     job.put("status", "downloading")
@@ -1564,7 +1689,7 @@ class ClipDockEngine(private val context: Context) {
                                     if (now - lastEmitMs >= 240L || rawPct >= 99.0) {
                                         lastEmitMs = now
                                         emitJob(job)
-                                        updateNotification(jobId, job.optString("title"), scaled.toInt(), stage)
+                                        updateNotification(jobId, job.optClean("title", "ClipDock"), scaled.toInt(), stage)
                                     }
                                 }
                             }
@@ -1575,19 +1700,18 @@ class ClipDockEngine(private val context: Context) {
                     if (workerResult.has("applied_remote_trim")) {
                         appliedRemoteTrim = workerResult.optBoolean("applied_remote_trim", appliedRemoteTrim)
                     }
-                    val realTitle = workerResult.optString("title").trim()
-                    val curTitle = job.optString("title").trim()
-                    if (realTitle.isNotEmpty() && (curTitle.isEmpty() || curTitle.startsWith("http") || curTitle.startsWith("tg://"))) {
+                    val realTitle = workerResult.optClean("title")
+                    if (realTitle.isNotEmpty() && isPlaceholderTitle(job.optClean("title"))) {
                         job.put("title", realTitle)
                     }
-                    val up = workerResult.optString("uploader").trim()
-                    if (up.isNotEmpty() && req.optString("uploader_hint").isEmpty()) req.put("uploader_hint", up)
-                    val th = workerResult.optString("thumbnail").trim()
-                    if (th.startsWith("http") && !job.optString("thumbnail").startsWith("http")) job.put("thumbnail", th)
+                    val up = workerResult.optClean("uploader")
+                    if (up.isNotEmpty() && req.optClean("uploader_hint").isEmpty()) req.put("uploader_hint", up)
+                    val th = workerResult.optClean("thumbnail")
+                    if (th.startsWith("http") && !job.optClean("thumbnail").startsWith("http")) job.put("thumbnail", th)
                     val d = workerResult.optDouble("duration", 0.0)
                     if (!d.isNaN() && d > 0.0 && (job.isNull("duration") || job.optDouble("duration", 0.0) <= 0.0)) job.put("duration", d)
 
-                    val sp = workerResult.optString("src_path")
+                    val sp = workerResult.optClean("src_path")
                     if (sp.isNotEmpty() && File(sp).exists()) {
                         srcFile = File(sp)
                     }
@@ -1625,6 +1749,11 @@ class ClipDockEngine(private val context: Context) {
                         useAria2c = false
                     )
                     YoutubeDL.getInstance().execute(primaryReq, jobId, onProgress)
+                    val infoJson = workDir.listFiles()?.firstOrNull { it.name.endsWith(".info.json") }
+                    if (infoJson != null) {
+                        hydrateJobFromInfoJson(job, req, infoJson)
+                        emitJob(job)
+                    }
                 }
 
                 if (cancelFlags[jobId] == true) {
@@ -1645,8 +1774,9 @@ class ClipDockEngine(private val context: Context) {
                     resolvedSrc.extension.lowercase() !in listOf("mp4", "mkv", "webm", "mov", "avi", "ts", "flv", "m4v", "mp3", "m4a", "flac", "opus", "wav", "ogg", "aac")
 
                 if (isDirectAsset) {
-                    val origName = workerResult?.optString("filename").orEmpty().ifEmpty {
-                        "${sanitizeFilename(job.optString("title", "file"))}.${resolvedSrc.extension.ifEmpty { "bin" }}"
+                    val origName = workerResult?.optClean("filename").orEmpty().ifEmpty {
+                        val safeTitle = job.optClean("title", "file").takeIf { !isPlaceholderTitle(it) } ?: "telegram_file"
+                        "${sanitizeFilename(safeTitle)}.${resolvedSrc.extension.ifEmpty { "bin" }}"
                     }
                     val cleanOrig = sanitizeFullFilename(origName)
                     val ext = cleanOrig.substringAfterLast('.', resolvedSrc.extension.ifEmpty { "bin" }).lowercase()
@@ -1658,9 +1788,23 @@ class ClipDockEngine(private val context: Context) {
                     }
                     exportToPublicDownloads(finalFile, ext)
 
+                    val assetThumb: String? = if (ext in listOf("jpg", "jpeg", "png", "webp")) {
+                        try {
+                            val t = File(thumbsDir, "$jobId.$ext")
+                            finalFile.copyTo(t, overwrite = true)
+                            "/api/thumbs/${t.name}"
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else {
+                        cacheThumbnail(jobId, job.optClean("thumbnail").takeIf { it.startsWith("http") })
+                    }
+
+                    val displayTitle = job.optClean("title").takeIf { !isPlaceholderTitle(it) } ?: finalName
                     val doneTime = System.currentTimeMillis() / 1000.0
                     job.put("status", "completed")
                         .put("progress", 100.0)
+                        .put("title", displayTitle)
                         .put("mode", "file")
                         .put("container", ext)
                         .put("stage_label", "Saved to Downloads/ClipDock")
@@ -1669,21 +1813,22 @@ class ClipDockEngine(private val context: Context) {
                         .put("filesize", finalFile.length())
                         .put("speed_text", "")
                         .put("eta_seconds", 0)
+                    if (assetThumb != null) job.put("thumbnail", assetThumb)
                     emitJob(job)
-                    updateNotification(jobId, finalName, 100, "Saved to Downloads/ClipDock", finished = true)
+                    updateNotification(jobId, displayTitle, 100, "Saved to Downloads/ClipDock", finished = true)
 
                     val libItem = JSONObject()
                         .put("id", jobId)
-                        .put("title", job.optString("title", finalName))
+                        .put("title", displayTitle)
                         .put("filename", finalName)
                         .put("media_type", "file")
                         .put("ext", ext)
                         .put("filesize", finalFile.length())
                         .put("duration", JSONObject.NULL)
-                        .put("platform", job.optString("platform"))
-                        .put("platform_label", job.optString("platform_label"))
+                        .put("platform", job.optClean("platform", "file"))
+                        .put("platform_label", job.optClean("platform_label", "Direct File"))
                         .put("source_url", url)
-                        .put("thumbnail_url", JSONObject.NULL)
+                        .put("thumbnail_url", assetThumb ?: JSONObject.NULL)
                         .put("created_at", doneTime)
                         .put("quality", ext.uppercase())
                         .put("trim_range", JSONObject.NULL)
@@ -1697,9 +1842,9 @@ class ClipDockEngine(private val context: Context) {
                     f.isFile && f.extension.lowercase() in listOf("srt", "vtt")
                 }
 
-                // Fetch thumbnail in parallel with ffprobe so thumbnail I/O never slows down saving!
+                // Fetch remote thumbnail in parallel with ffprobe so thumbnail I/O never slows down saving!
                 val thumbDeferred = scope.async {
-                    cacheThumbnail(jobId, job.optString("thumbnail").takeIf { it.startsWith("http") })
+                    cacheThumbnail(jobId, job.optClean("thumbnail").takeIf { it.startsWith("http") })
                 }
 
                 // Stage 2: Probe streams once & process cleanly with bundled libffmpeg.so
@@ -1713,13 +1858,17 @@ class ClipDockEngine(private val context: Context) {
                 val processingLabel = processingStageLabel(effectiveMode, effectiveExt, hasTrim)
                 job.put("status", "processing").put("stage_label", processingLabel).put("progress", 90.0)
                 emitJob(job)
-                updateNotification(jobId, job.optString("title"), 90, processingLabel)
+                updateNotification(jobId, job.optClean("title", "ClipDock"), 90, processingLabel)
 
-                val template = req.optString("filename_template", "{title}").ifEmpty { "{title}" }
+                val cleanDisplayTitle = job.optClean("title").takeIf { !isPlaceholderTitle(it) }
+                    ?: "${job.optClean("platform_label", "ClipDock")} Clip"
+                job.put("title", cleanDisplayTitle)
+
+                val template = req.optClean("filename_template", "{title}").ifEmpty { "{title}" }
                 val stem = sanitizeFilename(
                     template
-                        .replace("{title}", job.optString("title", "media"))
-                        .replace("{uploader}", req.optString("uploader_hint", "creator"))
+                        .replace("{title}", cleanDisplayTitle)
+                        .replace("{uploader}", req.optClean("uploader_hint", "creator"))
                         .replace("{resolution}", if (quality.all { it.isDigit() }) "${quality}p" else quality)
                         .replace("{date}", "clipdock")
                 )
@@ -1733,7 +1882,7 @@ class ClipDockEngine(private val context: Context) {
                     subFile != null ||
                     resolvedSrc.extension.lowercase() != effectiveExt
 
-                val localThumbUrl = thumbDeferred.await()
+                var localThumbUrl = thumbDeferred.await()
                 val localThumbFile = localThumbUrl?.let { File(thumbsDir, it.substringAfterLast("/")) }?.takeIf { it.exists() }
 
                 if (needsStage2) {
@@ -1749,8 +1898,8 @@ class ClipDockEngine(private val context: Context) {
                         normalizeAudio = normalizeAudio,
                         embedMetadata = embedMeta,
                         embedThumbnail = embedThumb,
-                        title = job.optString("title", ""),
-                        uploader = req.optString("uploader_hint", ""),
+                        title = cleanDisplayTitle,
+                        uploader = req.optClean("uploader_hint"),
                         subtitleFile = subFile,
                         thumbFile = localThumbFile,
                         gifFps = req.optInt("gif_fps", 15).coerceIn(5, 30),
@@ -1766,9 +1915,13 @@ class ClipDockEngine(private val context: Context) {
                     throw IllegalStateException("Output file was empty after processing.")
                 }
 
+                // If remote thumbnail was missing or blocked, extract a crisp real frame directly from the video!
+                if (localThumbUrl == null && effectiveMode != "audio" && effectiveExt != "gif") {
+                    localThumbUrl = extractVideoThumbnailFrame(jobId, finalFile)
+                }
+
                 exportToPublicDownloads(finalFile, effectiveExt)
 
-                // Avoid spawning a second libffprobe.so process when stream wasn't re-encoded!
                 val finalDuration = if (needsStage2) probeStreams(finalFile).duration else probe.duration
                 val mediaType = when {
                     effectiveExt == "gif" -> "gif"
@@ -1779,6 +1932,7 @@ class ClipDockEngine(private val context: Context) {
                 val doneTime = System.currentTimeMillis() / 1000.0
                 job.put("status", "completed")
                     .put("progress", 100.0)
+                    .put("title", cleanDisplayTitle)
                     .put("stage_label", "Saved to Downloads/ClipDock")
                     .put("completed_at", doneTime)
                     .put("filename", finalName)
@@ -1788,18 +1942,18 @@ class ClipDockEngine(private val context: Context) {
                     .put("eta_seconds", 0)
                 if (localThumbUrl != null) job.put("thumbnail", localThumbUrl)
                 emitJob(job)
-                updateNotification(jobId, job.optString("title"), 100, "Saved to Downloads/ClipDock", finished = true)
+                updateNotification(jobId, cleanDisplayTitle, 100, "Saved to Downloads/ClipDock", finished = true)
 
                 val libItem = JSONObject()
                     .put("id", jobId)
-                    .put("title", job.optString("title"))
+                    .put("title", cleanDisplayTitle)
                     .put("filename", finalName)
                     .put("media_type", mediaType)
                     .put("ext", effectiveExt)
                     .put("filesize", finalFile.length())
                     .put("duration", finalDuration ?: job.opt("duration") ?: JSONObject.NULL)
-                    .put("platform", job.optString("platform"))
-                    .put("platform_label", job.optString("platform_label"))
+                    .put("platform", job.optClean("platform", "generic"))
+                    .put("platform_label", job.optClean("platform_label", "Web Media"))
                     .put("source_url", url)
                     .put("thumbnail_url", localThumbUrl ?: job.opt("thumbnail") ?: JSONObject.NULL)
                     .put("created_at", doneTime)
@@ -1824,17 +1978,17 @@ class ClipDockEngine(private val context: Context) {
     private fun hydrateJobFromInfoJson(job: JSONObject, req: JSONObject, infoFile: File) {
         try {
             val info = JSONObject(infoFile.readText(Charsets.UTF_8))
-            val realTitle = info.optString("title").trim()
-            val curTitle = job.optString("title").trim()
-            if (realTitle.isNotEmpty() && (curTitle.isEmpty() || curTitle.startsWith("http://") || curTitle.startsWith("https://"))) {
+            val realTitle = info.optClean("title")
+            val curTitle = job.optClean("title")
+            if (realTitle.isNotEmpty() && (curTitle.isEmpty() || curTitle.startsWith("http://") || curTitle.startsWith("https://") || curTitle.endsWith("Fetching title…"))) {
                 job.put("title", realTitle)
             }
-            val uploader = info.optString("uploader", info.optString("channel")).trim()
-            if (uploader.isNotEmpty() && req.optString("uploader_hint").isEmpty()) {
+            val uploader = info.optClean("uploader", info.optClean("channel"))
+            if (uploader.isNotEmpty() && req.optClean("uploader_hint").isEmpty()) {
                 req.put("uploader_hint", uploader)
             }
-            val thumb = info.optString("thumbnail").trim()
-            if (thumb.startsWith("http") && !job.optString("thumbnail").startsWith("http")) {
+            val thumb = info.optClean("thumbnail")
+            if (thumb.startsWith("http") && !job.optClean("thumbnail").startsWith("http")) {
                 job.put("thumbnail", thumb)
             }
             val dur = info.optDouble("duration", 0.0)
@@ -1900,12 +2054,13 @@ class ClipDockEngine(private val context: Context) {
             addOption("--newline")
             addOption("--no-check-formats")
             addOption("--no-mtime")
+            addOption("--force-ipv4")
             addOption("--concurrent-fragments", "8")
             addOption("--http-chunk-size", "10M")
             addOption("--buffer-size", "16K")
-            addOption("--retries", "3")
-            addOption("--fragment-retries", "3")
-            addOption("--socket-timeout", "20")
+            addOption("--retries", "5")
+            addOption("--fragment-retries", "5")
+            addOption("--socket-timeout", "15")
             if (cachedInfoFile == null) {
                 addOption("--write-info-json")
             }
@@ -2273,12 +2428,13 @@ class ClipDockEngine(private val context: Context) {
     }
 
     private fun cacheThumbnail(jobId: String, thumbUrl: String?): String? {
-        if (thumbUrl.isNullOrEmpty()) return null
+        if (thumbUrl.isNullOrEmpty() || thumbUrl.equals("null", ignoreCase = true)) return null
         return try {
             val conn = (URL(thumbUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 3000
-                readTimeout = 3000
-                setRequestProperty("User-Agent", "Mozilla/5.0")
+                instanceFollowRedirects = true
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
             }
             if (conn.responseCode in 200..299) {
                 val target = File(thumbsDir, "$jobId.jpg")
@@ -2292,6 +2448,31 @@ class ClipDockEngine(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun extractVideoThumbnailFrame(jobId: String, mediaFile: File): String? {
+        if (!ffmpegReady || !mediaFile.exists()) return null
+        val target = File(thumbsDir, "$jobId.jpg")
+        for (seek in listOf("1", "0")) {
+            try {
+                runBundledFfmpeg(
+                    listOf(
+                        "-y",
+                        "-ss", seek,
+                        "-i", mediaFile.absolutePath,
+                        "-frames:v", "1",
+                        "-vf", "scale=640:-2",
+                        "-q:v", "4",
+                        target.absolutePath
+                    )
+                )
+                if (target.exists() && target.length() > 200) {
+                    return "/api/thumbs/${target.name}"
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     private fun markJobFailed(job: JSONObject, message: String) {
