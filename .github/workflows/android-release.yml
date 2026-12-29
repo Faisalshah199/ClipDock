@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach signed APK to (e.g. v3.1.0)"
+        required: true
+        default: "v3.1.0"
+        type: string
 
 permissions:
   contents: write
@@ -22,39 +28,67 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Gradle
+      - name: Setup Gradle 8.8
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
 
       - name: Decode Release Keystore
-        if: ${{ secrets.CLIPDOCK_KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.CLIPDOCK_KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/clipdock-release.keystore"
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ERROR: CLIPDOCK_KEYSTORE_BASE64 secret is missing!"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/clipdock-release.jks"
+          ls -lh "$RUNNER_TEMP/clipdock-release.jks"
 
       - name: Build Signed Release APK
         working-directory: android
         env:
-          CLIPDOCK_KEYSTORE_PATH: ${{ runner.temp }}/clipdock-release.keystore
+          CLIPDOCK_STORE_FILE: ${{ runner.temp }}/clipdock-release.jks
           CLIPDOCK_STORE_PASSWORD: ${{ secrets.CLIPDOCK_STORE_PASSWORD }}
           CLIPDOCK_KEY_ALIAS: ${{ secrets.CLIPDOCK_KEY_ALIAS }}
           CLIPDOCK_KEY_PASSWORD: ${{ secrets.CLIPDOCK_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon
 
-      - name: Prepare Release Artifacts & SHA-256
+      - name: Verify APK Signature & Compute SHA-256
+        id: pkg
         run: |
-          TAG="${GITHUB_REF_NAME:-v3.0.0}"
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
           APK_OUT="ClipDock-${TAG}.apk"
           cp "$APK_SRC" "$APK_OUT"
-          sha256sum "$APK_OUT" > "${APK_OUT}.sha256"
-          cat "${APK_OUT}.sha256"
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            ClipDock-*.apk
-            ClipDock-*.apk.sha256
+          APKSIGNER=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_OUT"
+          fi
+
+          SHA=$(sha256sum "$APK_OUT" | awk '{print $1}')
+          echo "${SHA}  ${APK_OUT}" > "${APK_OUT}.sha256"
+          cat "${APK_OUT}.sha256"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk=${APK_OUT}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Attach Signed APK & Exact SHA-256 to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          APK_OUT: ${{ steps.pkg.outputs.apk }}
+          APK_SHA: ${{ steps.pkg.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "ClipDock ${TAG}" --generate-notes
+          fi
+          gh release upload "$TAG" "$APK_OUT" "${APK_OUT}.sha256" --clobber
+
+          # Keep the release body SHA-256 synchronized with the uploaded APK so in-app verifier matches 100%
+          CUR_BODY=$(gh release view "$TAG" --json body -q .body)
+          NEW_BODY=$(python3 -c 'import re, sys; b, s = sys.argv[1], sys.argv[2]; print(re.sub(r"\b[0-9a-fA-F]{64}\b", s, b) if re.search(r"\b[0-9a-fA-F]{64}\b", b) else b.rstrip() + f"\n\n**SHA-256:** `{s}`\n", end="")' "$CUR_BODY" "$APK_SHA")
+          gh release edit "$TAG" --notes "$NEW_BODY"
+          echo "RELEASE_ASSETS_AND_SHA_SYNCED: ${TAG} -> ${APK_SHA}"
