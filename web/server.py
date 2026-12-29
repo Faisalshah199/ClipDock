@@ -35,7 +35,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="ClipDock Media Studio", version="3.2.0", lifespan=lifespan)
+app = FastAPI(title="ClipDock Media Studio", version="3.2.1", lifespan=lifespan)
 
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,8 +65,10 @@ async def favicon() -> Response:
 
 def _find_local_apk() -> Path:
     candidates = [
-        BASE_DIR.parent / "android" / "ClipDock-v3.2.apk",
-        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.apk",
+        BASE_DIR.parent / "android" / "ClipDock_v3.2.1.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock_v3.2.1.apk",
+        BASE_DIR.parent / "android" / "ClipDock-v3.2.1.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.1.apk",
     ]
     for p in candidates:
         if p.exists():
@@ -79,13 +81,14 @@ async def health() -> dict[str, Any]:
     apk_path = _find_local_apk()
     return {
         "status": "ok",
-        "app_version": "3.2.0",
-        "version_code": 6,
+        "app_version": "3.2.1",
+        "version_code": 7,
         "yt_dlp_version": yt_dlp.version.__version__,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "aria2c_available": shutil.which("aria2c") is not None,
         "warm_worker_ready": True,
         "telethon_available": engine.telegram.is_telethon_available(),
+        "telethon_error": getattr(engine.telegram, "telethon_error", None),
         "apk_available": apk_path.exists(),
         "active_jobs": sum(1 for j in engine.list_jobs() if j.status.value in ("queued", "inspecting", "downloading", "processing")),
         "library_count": len(engine.list_library()),
@@ -100,7 +103,7 @@ async def download_apk() -> FileResponse:
         raise HTTPException(status_code=404, detail="Android APK not built yet.")
     return FileResponse(
         path=str(apk_path),
-        filename="ClipDock-v3.2.apk",
+        filename="ClipDock_v3.2.1.apk",
         media_type="application/vnd.android.package-archive",
     )
 
@@ -167,6 +170,26 @@ async def telegram_verify_2fa(payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)[:220])
 
 
+@app.post("/api/telegram/qr-start")
+async def telegram_qr_start(payload: dict[str, Any]) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    try:
+        return await loop.run_in_executor(
+            None, engine.telegram.qr_login_start,
+            int(payload.get("api_id") or 0), str(payload.get("api_hash") or ""))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:220])
+
+
+@app.post("/api/telegram/qr-wait")
+async def telegram_qr_wait() -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    try:
+        return await loop.run_in_executor(None, engine.telegram.qr_login_wait)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:220])
+
+
 @app.post("/api/telegram/logout")
 async def telegram_logout() -> dict[str, Any]:
     loop = asyncio.get_running_loop()
@@ -175,15 +198,15 @@ async def telegram_logout() -> dict[str, Any]:
 
 @app.get("/api/app-update/config")
 async def app_update_config() -> dict[str, Any]:
-    return {"current_version": "3.2.0", "version_code": 6, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
+    return {"current_version": "3.2.1", "version_code": 7, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
 
 
 @app.get("/api/app-update/check")
 async def app_update_check() -> dict[str, Any]:
     return {
         "status": "up_to_date",
-        "current_version": "3.2.0",
-        "latest_version": "3.2.0",
+        "current_version": "3.2.1",
+        "latest_version": "3.2.1",
         "github_repo": "Faisalshah199/ClipDock",
         "update_available": False,
         "message": "In-app APK updates run directly inside the Android app.",
@@ -193,6 +216,11 @@ async def app_update_check() -> dict[str, Any]:
 @app.get("/api/app-update/progress")
 async def app_update_progress() -> dict[str, Any]:
     return {"active": False, "downloaded_bytes": 0, "total_bytes": 0, "percent": 0.0, "stage": "Idle"}
+
+
+@app.post("/api/app-update/cancel")
+async def app_update_cancel() -> dict[str, Any]:
+    return {"cancelled": True}
 
 
 @app.get("/api/samples")

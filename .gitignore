@@ -43,3 +43,4 @@ downloads/
 *.session-journal
 .DS_Store
 Thumbs.db
+*.hprof

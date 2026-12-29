@@ -129,8 +129,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             setDownloadListener { url, _, _, _, _ ->
-                if (url.contains("/api/library/") && url.endsWith("/download")) {
-                    val id = url.substringAfter("/api/library/").substringBefore("/download")
+                val cleanPath = try { android.net.Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
+                if (cleanPath.startsWith("/api/library/") && cleanPath.endsWith("/download")) {
+                    val id = cleanPath.substringAfter("/api/library/").substringBefore("/download")
                     val file = engine.getLibraryFile(id)
                     if (file != null) {
                         val ok = engine.exportToPublicDownloads(file, file.extension)
@@ -151,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(rootContainer)
 
         extractShareIntent(intent)
-        webView.loadUrl("http://127.0.0.1:$port/")
+        webView.loadUrl("http://127.0.0.1:$port/?token=${server.authToken}")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

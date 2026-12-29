@@ -59,6 +59,11 @@
   // DOM References
   // --------------------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
+  const withAuthToken = (u) => {
+    const t = window.__CLIPDOCK_TOKEN;
+    if (!t || !u || !String(u).startsWith("/api/") || String(u).includes("token=")) return u;
+    return `${u}${String(u).includes("?") ? "&" : "?"}token=${encodeURIComponent(t)}`;
+  };
 
   const dom = {
     // Topbar
@@ -247,6 +252,7 @@
     tgApiHashInput: $("tgApiHashInput"),
     tgPhoneInput: $("tgPhoneInput"),
     tgSendCodeBtn: $("tgSendCodeBtn"),
+    tgQrBtn: $("tgQrBtn"),
     tgCodeWrap: $("tgCodeWrap"),
     tgCodeInput: $("tgCodeInput"),
     tgVerifyCodeBtn: $("tgVerifyCodeBtn"),
@@ -263,6 +269,8 @@
     appUpdateResult: $("appUpdateResult"),
     appUpdateMsg: $("appUpdateMsg"),
     installAppUpdateBtn: $("installAppUpdateBtn"),
+    cancelAppUpdateBtn: $("cancelAppUpdateBtn"),
+    appUpdateFallbackLink: $("appUpdateFallbackLink"),
     settingsSoundToggle: $("settingsSoundToggle"),
 
     // Drag overlay + Toast + Footer
@@ -1539,7 +1547,7 @@
           : state.isAndroid
             ? `<button type="button" class="btn btn-secondary btn-sm" data-job-action="open" data-job-id="${job.job_id}">Open</button>`
             : ""}
-        <a href="/api/library/${job.job_id}/download" download class="btn btn-primary btn-sm">Save</a>
+        <a href="${withAuthToken(`/api/library/${job.job_id}/download`)}" download class="btn btn-primary btn-sm">Save</a>
         <button type="button" class="btn btn-ghost btn-sm" data-job-action="remove" data-job-id="${job.job_id}" title="Dismiss">&times;</button>
       `;
     } else {
@@ -1644,7 +1652,7 @@
       return;
     }
     const a = document.createElement("a");
-    a.href = `/api/library/${itemId}/download`;
+    a.href = withAuthToken(`/api/library/${itemId}/download`);
     a.download = "";
     document.body.appendChild(a);
     a.click();
@@ -1722,10 +1730,11 @@
       .map((item) => {
         const isFile = item.media_type === "file";
         const safeItemTitle = cleanDisplayTitle(item.title, cleanDisplayTitle(item.filename, "Saved File"));
-        const thumbSrc =
+        const thumbSrc = withAuthToken(
           item.media_type === "gif"
             ? `/api/library/${item.id}/stream`
-            : item.thumbnail_url || "";
+            : item.thumbnail_url || ""
+        );
         const durBadge =
           item.duration != null && !isFile
             ? `<span class="vault-badge-dark vault-dur mono">${formatTime(item.duration)}</span>`
@@ -1758,7 +1767,7 @@
         const primaryAction = isFile
           ? state.isAndroid
             ? `<button type="button" class="btn btn-secondary btn-sm" data-vault-action="open" data-item-id="${item.id}">Open</button>`
-            : `<a href="/api/library/${item.id}/download" download class="btn btn-secondary btn-sm">Download</a>`
+            : `<a href="${withAuthToken(`/api/library/${item.id}/download`)}" download class="btn btn-secondary btn-sm">Download</a>`
           : `<button type="button" class="btn btn-secondary btn-sm" data-vault-action="play" data-item-id="${item.id}">Play</button>`;
 
         return `
@@ -1778,7 +1787,7 @@
                 ${primaryAction}
                 <div style="display:flex;gap:0.3rem;">
                   ${state.isAndroid ? `<button type="button" class="btn btn-secondary btn-sm" data-vault-action="share" data-item-id="${item.id}">Share</button>` : ""}
-                  <a href="/api/library/${item.id}/download" download class="btn btn-primary btn-sm">Save</a>
+                  <a href="${withAuthToken(`/api/library/${item.id}/download`)}" download class="btn btn-primary btn-sm">Save</a>
                   <button type="button" class="btn btn-danger-ghost btn-sm" data-vault-action="delete" data-item-id="${item.id}" title="Delete from Vault">Delete</button>
                 </div>
               </div>
@@ -1797,10 +1806,10 @@
 
     dom.playerTitle.textContent = item.title;
     dom.playerBadge.textContent = `${item.ext.toUpperCase()} · ${formatBytes(item.filesize)}`;
-    dom.playerSaveLink.href = `/api/library/${item.id}/download`;
+    dom.playerSaveLink.href = withAuthToken(`/api/library/${item.id}/download`);
     dom.playerSaveLink.setAttribute("download", item.filename);
 
-    const streamUrl = `/api/library/${item.id}/stream`;
+    const streamUrl = withAuthToken(`/api/library/${item.id}/stream`);
 
     // Hide all stages first
     dom.videoPlayer.classList.add("hidden");
@@ -1830,7 +1839,7 @@
       dom.audioTrackName.textContent = item.title;
       dom.audioTrackSub.textContent = `${item.platform_label} · ${item.ext.toUpperCase()} · ${formatBytes(item.filesize)}`;
       if (item.thumbnail_url) {
-        dom.audioCover.src = item.thumbnail_url;
+        dom.audioCover.src = withAuthToken(item.thumbnail_url);
         dom.audioCover.classList.remove("hidden");
       } else {
         dom.audioCover.classList.add("hidden");
@@ -2014,11 +2023,15 @@
       }
     }
 
+    // Restore saved API ID / masked phone; API hash is never sent back to UI.
+    if (st?.saved_api_id && dom.tgApiIdInput && !dom.tgApiIdInput.value) dom.tgApiIdInput.value = st.saved_api_id;
+    if (st?.configured && dom.tgApiHashInput) dom.tgApiHashInput.placeholder = "Saved on this phone (leave blank to reuse)";
+    if (st?.phone_masked && dom.tgPhoneInput && !dom.tgPhoneInput.value) dom.tgPhoneInput.placeholder = `Saved: ${st.phone_masked} (leave blank to reuse)`;
     if (!dom.tgStatusBadge) return;
     dom.tgStatusBadge.classList.toggle("tag-ok", connected);
     if (!avail) {
       dom.tgStatusBadge.textContent = "Unavailable";
-      dom.tgStatusDetail.textContent = "Telethon runtime not loaded. Public t.me links still work.";
+      dom.tgStatusDetail.textContent = `Telegram runtime failed to load${st?.telethon_error ? `: ${st.telethon_error}` : ""}. Public t.me links still work.`;
       dom.tgStatusDetail.classList.remove("hidden");
       dom.tgStepCredentials.classList.add("hidden");
       dom.tgCodeWrap.classList.add("hidden");
@@ -2063,8 +2076,9 @@
     const apiId = Number((dom.tgApiIdInput?.value || "").trim());
     const apiHash = (dom.tgApiHashInput?.value || "").trim();
     const phone = (dom.tgPhoneInput?.value || "").trim();
-    if (!apiId || !apiHash || !phone) {
-      toast("Enter API ID, API Hash, and Phone Number first.", "err");
+    // Blank fields reuse the one-time saved setup on this phone.
+    if ((!apiId && !dom.tgApiHashInput?.placeholder?.startsWith("Saved")) || (!apiHash && !phone && !apiId)) {
+      toast("Enter API ID, API Hash, and Phone Number first (one time).", "err");
       return;
     }
     dom.tgSendCodeBtn.disabled = true;
@@ -2173,6 +2187,34 @@
     }
   }
 
+  async function tgQrLogin() {
+    const apiId = Number((dom.tgApiIdInput?.value || "").trim());
+    const apiHash = (dom.tgApiHashInput?.value || "").trim();
+    if (dom.tgQrBtn) { dom.tgQrBtn.disabled = true; dom.tgQrBtn.textContent = "Starting QR…"; }
+    try {
+      const res = await fetch("/api/telegram/qr-start", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_id: apiId || 0, api_hash: apiHash }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "QR login failed.");
+      if (data.status === "already_connected") { toast("Already connected.", "ok"); loadTelegramStatus(); return; }
+      dom.tgStatusDetail.textContent = `Scan with Telegram app (Settings, Devices, Link Desktop Device): ${data.qr_url}`;
+      dom.tgStatusDetail.classList.remove("hidden");
+      for (let i = 0; i < 15; i++) {
+        const wr = await fetch("/api/telegram/qr-wait", { method: "POST" });
+        const wd = await wr.json();
+        if (wd.status === "connected") { toast("Telegram connected.", "ok"); loadTelegramStatus(); return; }
+        if (wd.status === "2fa_required") { dom.tg2faWrap.classList.remove("hidden"); return; }
+      }
+      toast("QR not scanned yet. Tap QR Login again for a fresh code.", "err");
+    } catch (err) {
+      toast(err.message || "QR login failed.", "err");
+    } finally {
+      if (dom.tgQrBtn) { dom.tgQrBtn.disabled = false; dom.tgQrBtn.textContent = "QR Login"; }
+    }
+  }
+
   async function loadAppUpdateConfig() {
     try {
       const res = await fetch("/api/app-update/config");
@@ -2212,9 +2254,13 @@
         const sizeLabel = data.apk_size ? ` (${formatBytes(data.apk_size)})` : "";
         dom.appUpdateMsg.textContent = `Update available: v${data.latest_version}${sizeLabel}${data.release_notes ? ` — ${data.release_notes.slice(0, 160)}` : ""}`;
         dom.installAppUpdateBtn.classList.remove("hidden");
+        if (dom.appUpdateFallbackLink) {
+          dom.appUpdateFallbackLink.href = data.release_url || dom.appUpdateFallbackLink.href;
+          dom.appUpdateFallbackLink.classList.remove("hidden");
+        }
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.0"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.1"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2225,10 +2271,23 @@
     }
   }
 
+  let updateAbort = null;
+  let updateAwaitingPermission = false;
+  document.addEventListener("visibilitychange", () => {
+    // Returned from Install unknown apps settings: resume automatically once.
+    if (!document.hidden && updateAwaitingPermission && state.pendingUpdate?.apk_url) {
+      updateAwaitingPermission = false;
+      installAppUpdate();
+    }
+  });
+
   async function installAppUpdate() {
     if (!state.pendingUpdate?.apk_url) return;
     dom.installAppUpdateBtn.disabled = true;
     dom.installAppUpdateBtn.textContent = "Preparing update…";
+    if (dom.cancelAppUpdateBtn) dom.cancelAppUpdateBtn.classList.remove("hidden");
+    updateAbort = new AbortController();
+    const abortTimer = setTimeout(() => updateAbort?.abort(), 21 * 60 * 1000);
     let pollTimer = null;
     const stopPoll = () => {
       if (pollTimer) {
@@ -2257,6 +2316,7 @@
     try {
       const res = await fetch("/api/app-update/install", {
         method: "POST",
+        signal: updateAbort.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           apk_url: state.pendingUpdate.apk_url,
@@ -2266,14 +2326,24 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "APK verification or install failed.");
       dom.appUpdateMsg.textContent = data.message || "Launching Android package installer…";
+      if (data.status === "permission_required") {
+        updateAwaitingPermission = true;
+        dom.installAppUpdateBtn.textContent = "Tap to Continue Update";
+      }
       toast(data.message || "Opening installer…", "ok");
     } catch (err) {
-      toast(err.message || "Update install failed.", "err");
-      dom.appUpdateMsg.textContent = err.message || "Update install failed.";
+      const msg = err.name === "AbortError"
+        ? "Update download cancelled or timed out. Tap Download & Install Update to retry, or open the GitHub release in browser."
+        : (err.message || "Update install failed.");
+      toast(msg, "err");
+      dom.appUpdateMsg.textContent = msg;
+      if (dom.appUpdateFallbackLink) dom.appUpdateFallbackLink.classList.remove("hidden");
     } finally {
+      clearTimeout(abortTimer);
       stopPoll();
+      if (dom.cancelAppUpdateBtn) dom.cancelAppUpdateBtn.classList.add("hidden");
       dom.installAppUpdateBtn.disabled = false;
-      dom.installAppUpdateBtn.textContent = "Download & Install Update";
+      if (!updateAwaitingPermission) dom.installAppUpdateBtn.textContent = "Download & Install Update";
     }
   }
 
@@ -2357,6 +2427,7 @@
       });
     }
     if (dom.tgSendCodeBtn) dom.tgSendCodeBtn.addEventListener("click", tgSendCode);
+    if (dom.tgQrBtn) dom.tgQrBtn.addEventListener("click", tgQrLogin);
     if (dom.tgVerifyCodeBtn) dom.tgVerifyCodeBtn.addEventListener("click", tgVerifyCode);
     if (dom.tgResetAuthBtn) {
       dom.tgResetAuthBtn.addEventListener("click", () => {
@@ -2369,6 +2440,10 @@
     if (dom.tgLogoutBtn) dom.tgLogoutBtn.addEventListener("click", tgLogout);
     if (dom.checkAppUpdateBtn) dom.checkAppUpdateBtn.addEventListener("click", checkAppUpdate);
     if (dom.installAppUpdateBtn) dom.installAppUpdateBtn.addEventListener("click", installAppUpdate);
+    if (dom.cancelAppUpdateBtn) dom.cancelAppUpdateBtn.addEventListener("click", async () => {
+      try { await fetch("/api/app-update/cancel", { method: "POST" }); } catch {}
+      updateAbort?.abort();
+    });
     if (dom.updateYtDlpBtn) dom.updateYtDlpBtn.addEventListener("click", updateYtDlpEngine);
 
     // 4-mode capture switcher: Social / Telegram / Files / Batch
@@ -2513,7 +2588,7 @@
     dom.saveThumbBtn.addEventListener("click", () => {
       if (!state.inspected?.thumbnail) return;
       const safeName = `${(state.inspected.title || "cover").replace(/[^a-z0-9_-]+/gi, "_").slice(0, 50)}.jpg`;
-      const href = `/api/proxy-thumbnail?url=${encodeURIComponent(state.inspected.thumbnail)}&filename=${encodeURIComponent(safeName)}`;
+      const href = withAuthToken(`/api/proxy-thumbnail?url=${encodeURIComponent(state.inspected.thumbnail)}&filename=${encodeURIComponent(safeName)}`);
       const a = document.createElement("a");
       a.href = href;
       a.download = safeName;

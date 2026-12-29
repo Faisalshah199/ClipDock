@@ -1,6 +1,11 @@
 package com.clipdock.studio
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.util.Log
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -23,7 +28,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.2.0"
+        private const val WORKER_ASSET_STAMP = "3.2.1"
     }
 
     private data class PendingCall(
@@ -33,7 +38,20 @@ class WarmPythonWorker(private val context: Context) {
 
     private val scriptDir = File(context.noBackupFilesDir, "clipdock_py").apply { mkdirs() }
     private val ytdlpCacheDir = File(context.cacheDir, "ytdlp_cache").apply { mkdirs() }
-    val telegramDir = File(context.filesDir, "telegram").apply { mkdirs() }
+    // Telegram session/config live in no-backup storage (never cloud/device-transfer backed up).
+    val telegramDir = File(context.noBackupFilesDir, "telegram").apply {
+        mkdirs()
+        // One-time migration from pre-3.2.1 filesDir location.
+        val legacy = File(context.filesDir, "telegram")
+        if (legacy.isDirectory) {
+            legacy.listFiles()?.forEach { src ->
+                val dst = File(this, src.name)
+                if (src.isFile && !dst.exists()) {
+                    try { src.copyTo(dst); src.delete() } catch (_: Exception) { }
+                }
+            }
+        }
+    }
 
     private val startLock = Any()
     private val writeLock = Any()
@@ -58,6 +76,16 @@ class WarmPythonWorker(private val context: Context) {
         private set
 
     @Volatile
+    var telethonError: String? = null
+        private set
+
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastDnsSignature: String = ""
+
+    @Volatile
     var lastBootError: String? = null
         private set
 
@@ -66,6 +94,74 @@ class WarmPythonWorker(private val context: Context) {
 
     @Volatile
     private var shuttingDown = false
+
+    /**
+     * Android-native DNS bridge. The bundled Termux-style Python/aria2 resolver reads
+     * $PREFIX/etc/resolv.conf, which Android never populates, so after a network switch,
+     * VPN or Private DNS change the warm process can fail every lookup with
+     * [Errno 7] No address associated with hostname while Kotlin still resolves.
+     * We copy the ACTIVE network's DNS servers (from LinkProperties, respecting the
+     * user's VPN/Private DNS choice, no hardcoded public DNS) into resolv.conf and
+     * pass them to the worker, and restart the idle worker when they change.
+     */
+    fun currentDnsServers(): List<String> {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return emptyList()
+            val net = cm.activeNetwork ?: return emptyList()
+            val lp: LinkProperties = cm.getLinkProperties(net) ?: return emptyList()
+            lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+                .filter { it.isNotBlank() }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeResolvConf(pythonHome: String, servers: List<String>) {
+        if (servers.isEmpty()) return
+        try {
+            val etc = File(pythonHome, "etc").apply { mkdirs() }
+            val body = servers.joinToString("\n") { "nameserver $it" } + "\noptions timeout:5 attempts:2\n"
+            val target = File(etc, "resolv.conf")
+            if (!target.exists() || target.readText() != body) target.writeText(body)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not write resolv.conf: ${e.message}")
+        }
+    }
+
+    fun registerNetworkCallback() {
+        if (networkCallback != null) return
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { onNetworkMaybeChanged() }
+                override fun onLost(network: Network) { onNetworkMaybeChanged() }
+                override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                    onNetworkMaybeChanged()
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    onNetworkMaybeChanged()
+                }
+            }
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build(), cb
+            )
+            networkCallback = cb
+            lastDnsSignature = currentDnsServers().joinToString(",")
+        } catch (e: Exception) {
+            Log.w(TAG, "Network callback unavailable: ${e.message}")
+        }
+    }
+
+    private fun onNetworkMaybeChanged() {
+        val sig = currentDnsServers().joinToString(",")
+        if (sig.isEmpty() || sig == lastDnsSignature) return
+        lastDnsSignature = sig
+        Log.i(TAG, "DNS servers changed, restarting idle Python worker")
+        Thread { restartIfIdle() }.start()
+    }
 
     /** Restart the warm Python process (e.g. after Android network switch / DNS Errno 7) when idle. */
     fun restartIfIdle(): Boolean {
@@ -114,6 +210,10 @@ class WarmPythonWorker(private val context: Context) {
                 nativeDir
             ).joinToString(":")
 
+            registerNetworkCallback()
+            val dnsServers = currentDnsServers()
+            lastDnsSignature = dnsServers.joinToString(",")
+            writeResolvConf(pythonHome, dnsServers)
             val workerScript = File(scriptDir, "clipdock_worker.py")
             val telethonZip = File(scriptDir, "telethon_bundle.zip")
 
@@ -136,6 +236,10 @@ class WarmPythonWorker(private val context: Context) {
                     env["CLIPDOCK_QJS_PATH"] = qjsBin
                     env["CLIPDOCK_ARIA2C_PATH"] = aria2Bin
                     env["CLIPDOCK_FFMPEG_PATH"] = ffmpegBin
+                    env["CLIPDOCK_DNS_SERVERS"] = dnsServers.joinToString(",")
+                    // No proxy UI exists; a stale inherited proxy env only breaks DNS/transport.
+                    listOf("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+                        .forEach { env.remove(it) }
                     redirectErrorStream(false)
                 }
 
@@ -177,6 +281,7 @@ class WarmPythonWorker(private val context: Context) {
                                 if (type == "ready") {
                                     ytDlpVersion = msg.optString("yt_dlp_version", ytDlpVersion)
                                     telethonAvailable = msg.optBoolean("telethon_available", false)
+                                    telethonError = msg.optString("telethon_error", "").ifBlank { null }
                                     lastBootError = null
                                     lastFailedBootMs = 0L
                                     isReady = true
@@ -281,6 +386,12 @@ class WarmPythonWorker(private val context: Context) {
     fun shutdown() {
         shuttingDown = true
         try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            networkCallback?.let { cm?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {
+        }
+        networkCallback = null
+        try {
             sendRaw(JSONObject().put("cmd", "shutdown").toString())
         } catch (_: Exception) {
         }
@@ -327,7 +438,14 @@ class WarmPythonWorker(private val context: Context) {
         val stamped = prefs.getString("py_worker_stamp", "")
         val files = listOf("clipdock_worker.py", "telegram_client.py", "telethon_bundle.zip")
         val missing = files.any { !File(scriptDir, it).exists() }
-        if (stamped == WORKER_ASSET_STAMP && !missing) return
+        val zipOk = try {
+            java.util.zip.ZipFile(File(scriptDir, "telethon_bundle.zip")).use { z ->
+                z.getEntry("telethon/__init__.py") != null && z.getEntry("rsa/__init__.py") != null
+            }
+        } catch (_: Exception) {
+            false
+        }
+        if (stamped == WORKER_ASSET_STAMP && !missing && zipOk) return
 
         scriptDir.mkdirs()
         for (name in files) {

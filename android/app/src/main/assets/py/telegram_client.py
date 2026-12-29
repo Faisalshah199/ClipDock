@@ -205,7 +205,17 @@ def inspect_public_embed(url: str) -> dict[str, Any]:
     }
 
 
+_TELETHON_IMPORT_ERROR: Optional[str] = None
+
+
+def telethon_import_error() -> Optional[str]:
+    """Exact import failure (module + message) for diagnostics, never swallowed."""
+    _import_telethon()
+    return _TELETHON_IMPORT_ERROR
+
+
 def _import_telethon():
+    global _TELETHON_IMPORT_ERROR
     try:
         from telethon import TelegramClient
         from telethon.errors import SessionPasswordNeededError
@@ -215,8 +225,10 @@ def _import_telethon():
             DocumentAttributeVideo,
         )
 
+        _TELETHON_IMPORT_ERROR = None
         return TelegramClient, SessionPasswordNeededError, DocumentAttributeFilename, DocumentAttributeVideo, DocumentAttributeAudio
-    except ImportError:
+    except Exception as exc:  # ImportError and any native-load failure
+        _TELETHON_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"[:240]
         return None
 
 
@@ -261,7 +273,10 @@ class TelegramSessionManager:
     async def _ensure_client(self, api_id: Optional[int] = None, api_hash: Optional[str] = None):
         mods = _import_telethon()
         if mods is None:
-            raise RuntimeError("Telegram MTProto library (Telethon) is not available in this environment.")
+            raise RuntimeError(
+                "Telegram runtime failed to load: "
+                + (telethon_import_error() or "unknown import error")
+            )
         TelegramClient = mods[0]
 
         cfg = self._load_config()
@@ -283,18 +298,45 @@ class TelegramSessionManager:
                     pass
                 self._client = None
 
+        session_arg: Any = str(self.session_base)
+        try:
+            import sqlite3  # noqa: F401
+        except Exception:
+            # Bundled Python without sqlite3: Telethon SQLite session would fail.
+            # Persist a StringSession in the same private no-backup folder instead.
+            from telethon.sessions import StringSession
+
+            saved = ""
+            sfile = self.state_dir / "session_string.txt"
+            if sfile.exists():
+                saved = sfile.read_text(encoding="utf-8").strip()
+            session_arg = StringSession(saved or None)
+            self._string_session_file = sfile
         self._client = TelegramClient(
-            str(self.session_base),
+            session_arg,
             aid,
             ahash,
             device_model="ClipDock Studio",
             system_version="Android",
-            app_version="3.0.0",
+            app_version="3.2.1",
             connection_retries=3,
             timeout=20,
         )
         await self._client.connect()
+        self._persist_string_session()
         return self._client
+
+    def _persist_string_session(self) -> None:
+        sfile = getattr(self, "_string_session_file", None)
+        if sfile is None or self._client is None:
+            return
+        try:
+            value = self._client.session.save()
+            if value:
+                sfile.write_text(value, encoding="utf-8")
+                os.chmod(sfile, 0o600)
+        except Exception:
+            pass
 
     def get_status(self) -> dict[str, Any]:
         avail = self.is_telethon_available()
@@ -303,10 +345,12 @@ class TelegramSessionManager:
         if not avail or not has_cfg:
             return {
                 "telethon_available": avail,
+                "telethon_error": telethon_import_error(),
                 "configured": has_cfg,
                 "connected": False,
                 "user_name": None,
                 "username": None,
+                "saved_api_id": cfg.get("api_id"),
                 "phone_masked": self._mask_phone(cfg.get("phone", "")) if cfg.get("phone") else None,
             }
 
@@ -330,6 +374,7 @@ class TelegramSessionManager:
                 "connected": res["connected"],
                 "user_name": res["user_name"],
                 "username": res["username"],
+                "saved_api_id": cfg.get("api_id"),
                 "phone_masked": self._mask_phone(cfg.get("phone", "")),
             }
         except Exception as exc:
@@ -344,8 +389,10 @@ class TelegramSessionManager:
             }
 
     def send_code(self, api_id: int, api_hash: str, phone: str) -> dict[str, Any]:
-        clean_hash = (api_hash or "").strip()
-        clean_phone = (phone or "").strip()
+        cfg = self._load_config()
+        api_id = int(api_id or cfg.get("api_id") or 0)
+        clean_hash = (api_hash or "").strip() or str(cfg.get("api_hash") or "")
+        clean_phone = (phone or "").strip() or str(cfg.get("phone") or "")
         if int(api_id) <= 0 or len(clean_hash) < 16:
             raise ValueError("Enter a valid Telegram API ID (number) and API Hash from my.telegram.org.")
         if not re.match(r"^\+?[0-9\s\-]{7,20}$", clean_phone):
@@ -394,6 +441,7 @@ class TelegramSessionManager:
             except SessionPasswordNeededError:
                 return {"status": "2fa_required"}
             self._pending_auth.clear()
+            self._persist_string_session()
             me = await client.get_me()
             name = " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip()
             return {"status": "connected", "user_name": name or "Telegram User", "username": getattr(me, "username", None)}
@@ -408,11 +456,53 @@ class TelegramSessionManager:
             client = await self._ensure_client()
             await client.sign_in(password=password)
             self._pending_auth.clear()
+            self._persist_string_session()
             me = await client.get_me()
             name = " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip()
             return {"status": "connected", "user_name": name or "Telegram User", "username": getattr(me, "username", None)}
 
         return self._loop.run_until_complete(_verify_pw())
+
+    def qr_login_start(self, api_id: int, api_hash: str) -> dict[str, Any]:
+        cfg = self._load_config()
+        api_id = int(api_id or cfg.get("api_id") or 0)
+        clean_hash = (api_hash or "").strip() or str(cfg.get("api_hash") or "")
+        if api_id <= 0 or len(clean_hash) < 16:
+            raise ValueError("QR login still needs your own API ID and API Hash from my.telegram.org (one time).")
+        self._save_config({"api_id": api_id, "api_hash": clean_hash, "phone": cfg.get("phone", "")})
+
+        async def _start():
+            client = await self._ensure_client(api_id, clean_hash)
+            if await client.is_user_authorized():
+                return {"status": "already_connected"}
+            qr = await client.qr_login()
+            self._qr_login = qr
+            return {"status": "qr_ready", "qr_url": qr.url}
+
+        return self._loop.run_until_complete(_start())
+
+    def qr_login_wait(self) -> dict[str, Any]:
+        qr = getattr(self, "_qr_login", None)
+        if qr is None:
+            raise ValueError("No QR login in progress. Tap QR login first.")
+
+        async def _wait():
+            try:
+                await asyncio.wait_for(qr.wait(), timeout=8)
+            except asyncio.TimeoutError:
+                return {"status": "waiting"}
+            except Exception as exc:
+                if "password" in str(exc).lower() or type(exc).__name__ == "SessionPasswordNeededError":
+                    return {"status": "2fa_required"}
+                raise
+            self._persist_string_session()
+            client = await self._ensure_client()
+            me = await client.get_me()
+            name = " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip()
+            return {"status": "connected", "user_name": name or "Telegram User",
+                    "username": getattr(me, "username", None)}
+
+        return self._loop.run_until_complete(_wait())
 
     def logout(self) -> dict[str, Any]:
         async def _out():

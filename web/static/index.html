@@ -275,7 +275,7 @@
             <div class="file-headers-body">
               <input id="fileCustomNameInput" type="text" class="studio-input mono" placeholder="Optional custom filename (e.g. report.pdf)" />
               <input id="fileRefererInput" type="text" class="studio-input mono" placeholder="Optional Referer URL (for protected download links)" />
-              <input id="fileCookieInput" type="text" class="studio-input mono" placeholder="Optional Cookie header (local request only)" />
+              <input id="fileCookieInput" type="password" autocomplete="off" class="studio-input mono" placeholder="Optional Cookie header (local request only)" />
             </div>
           </details>
 
@@ -769,7 +769,7 @@
     <div class="player-dialog settings-dialog">
       <div class="player-header">
         <div class="player-title-wrap">
-          <span class="tag tag-solid mono">v3.2</span>
+          <span class="tag tag-solid mono">v3.2.1</span>
           <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
         </div>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
@@ -801,6 +801,7 @@
                 <li>Enter any short App title &amp; Short name (e.g. <code>ClipDockPersonal</code>), choose <strong>Android</strong>, and tap <strong>Create application</strong>.</li>
                 <li>Copy your numeric <strong>App api_id</strong> and 32-character <strong>App api_hash</strong> below.</li>
               </ol>
+              <p><strong>Honest limit:</strong> Public t.me posts need no login or API keys. Private chats and large files need your own Telegram login, and Telegram requires your own api_id/api_hash for that. ClipDock cannot safely embed shared credentials. This is one-time; the session is reused after that.</p>
               <p><strong>Safety &amp; Risks:</strong> Credentials stay strictly on your phone (<code>0600</code> private storage) and you can revoke access anytime in Telegram &rarr; Settings &rarr; Devices. Never share your API Hash with others, and avoid aggressive bulk scraping (normal personal downloads are fine).</p>
             </div>
           </details>
@@ -822,6 +823,8 @@
             </label>
             <div class="settings-btn-row settings-field-full">
               <button id="tgSendCodeBtn" type="button" class="btn btn-primary btn-sm">Send Telegram Code</button>
+              <button id="tgQrBtn" type="button" class="btn btn-secondary btn-sm">QR Login</button>
+              <a class="btn btn-secondary btn-sm" href="https://my.telegram.org/apps" target="_blank" rel="noopener">Open my.telegram.org</a>
             </div>
           </div>
 
@@ -858,13 +861,13 @@
               <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
               <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
             </div>
-            <span id="appVerLabel" class="tag mono">v3.2.0</span>
+            <span id="appVerLabel" class="tag mono">v3.2.1</span>
           </div>
 
           <div class="settings-form-grid">
             <label class="settings-field settings-field-full">
               <span class="control-label">GitHub Releases Repository (owner/repo)</span>
-              <input id="updateRepoInput" type="text" class="studio-input mono" placeholder="owner/clipdock" autocomplete="off" />
+              <input id="updateRepoInput" type="text" class="studio-input mono" placeholder="Faisalshah199/ClipDock" readonly autocomplete="off" />
             </label>
             <div class="settings-btn-row settings-field-full">
               <button id="checkAppUpdateBtn" type="button" class="btn btn-primary btn-sm">Check for Updates</button>
@@ -875,6 +878,8 @@
           <div id="appUpdateResult" class="update-result-box hidden">
             <p id="appUpdateMsg" class="settings-note"></p>
             <button id="installAppUpdateBtn" type="button" class="btn btn-primary btn-sm hidden">Download &amp; Install Update</button>
+            <button id="cancelAppUpdateBtn" type="button" class="btn btn-secondary btn-sm hidden">Cancel Update</button>
+            <a id="appUpdateFallbackLink" class="btn btn-secondary btn-sm hidden" href="https://github.com/Faisalshah199/ClipDock/releases/latest" target="_blank" rel="noopener">Open GitHub Release in Browser</a>
           </div>
         </section>
 

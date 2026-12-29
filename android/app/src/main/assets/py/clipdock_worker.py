@@ -41,6 +41,7 @@ import yt_dlp  # noqa: E402
 from telegram_client import (  # noqa: E402
     TelegramSessionManager,
     is_telegram_url,
+    telethon_import_error,
 )
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -200,21 +201,32 @@ def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
         attempts.extend(TIKTOK_FALLBACK_ARGS)
 
     last_err: Optional[Exception] = None
+    # DNS failures (Errno 7) get bounded backoff retries, second attempt forced IPv4.
+    dns_rounds = [(False, 0.0), (False, 1.5), (True, 3.0)]
     for ex_args in attempts:
-        opts = {**_base_ydl_opts(platform, ex_args), "skip_download": True}
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-            if info and info.get("_type") == "playlist" and info.get("entries"):
-                entries = [e for e in info["entries"] if e]
-                if entries:
-                    info = entries[0]
-            if info:
-                return info
-        except Exception as exc:
-            last_err = exc
-            low = str(exc).lower()
-            if any(k in low for k in ("drm", "private account", "private post", "sign in", "login required")):
+        for round_idx, (force_v4, backoff) in enumerate(dns_rounds):
+            if backoff:
+                time.sleep(backoff)
+            opts = {**_base_ydl_opts(platform, ex_args, force_ipv4=force_v4), "skip_download": True, "socket_timeout": 12, "extractor_retries": 2, "retries": 3}
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                if info and info.get("_type") == "playlist" and info.get("entries"):
+                    entries = [e for e in info["entries"] if e]
+                    if entries:
+                        info = entries[0]
+                if info:
+                    return info
+                break
+            except Exception as exc:
+                last_err = exc
+                low = str(exc).lower()
+                if any(k in low for k in ("drm", "private account", "private post", "sign in", "login required")):
+                    break
+                if not _is_dns_error(str(exc)):
+                    break
+                # else loop to next DNS round
+            else:
                 break
 
     if last_err is not None:
@@ -426,13 +438,39 @@ def _build_format_selector(mode: str, container: str, quality: str, fallback: bo
     return "bestvideo+bestaudio/best"
 
 
+def _is_dns_error(raw: str) -> bool:
+    low = (raw or "").lower()
+    return any(k in low for k in (
+        "errno 7", "no address associated", "name or service not known",
+        "temporary failure in name resolution", "nodename nor servname",
+        "getaddrinfo failed",
+    ))
+
+
 def _friendly_error(raw: str) -> str:
     clean = ANSI_RE.sub("", raw or "Request failed")
     low = clean.lower()
+    if _is_dns_error(clean):
+        return ("Network/DNS problem: this phone could not resolve the site address. "
+                "Check internet, VPN and Private DNS settings, then tap Retry.")
+    if "403" in low:
+        return "Site refused the download (403). Link may be expired or login-only. Copy a fresh public link and retry."
+    if "404" in low:
+        return "Link not found (404). It may be deleted or copied incomplete. Check the link and retry."
+    if "requested format" in low or "format is not available" in low:
+        return "Chosen quality is not available for this link. Retry with Best or a lower quality."
+    if any(k in low for k in ("timed out", "timeout", "connection reset", "errno 103", "errno 104", "broken pipe")):
+        return "Network connection dropped or timed out. Check internet/VPN, then tap Retry."
     if "drm" in low:
         return "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
     if any(k in low for k in ("sign in", "logged-in", "login required", "private account", "private post", "cookies")):
         return "This link requires sign-in or is private. Only publicly accessible links (or your signed-in Telegram chats) are supported."
+    if any(k in low for k in ("no space left", "errno 28", "enospc", "disk full")):
+        return "Not enough free storage on this phone to save the download. Free up space and retry."
+    if any(k in low for k in ("ffmpeg", "mux", "postprocessing", "merger", "moov atom")):
+        return "Could not merge video and audio streams on device. Retry or choose another format."
+    if any(k in low for k in ("410", "expired", "url has expired", "signature expired")):
+        return "Download link expired. Copy a fresh link and tap Retry."
     if "unsupported url" in low or "no video formats" in low:
         return "No downloadable public media was found at this URL."
     return clean.replace("ERROR:", "").strip()[:220]
@@ -665,6 +703,10 @@ def _handle_download(req: dict[str, Any]) -> None:
                 and not _is_tiktok_url(url, platform)
             ):
                 args = ["-x", "16", "-s", "16", "-j", "16", "-k", "1M", "--file-allocation=none", "--continue=true", "--max-tries=5", "--retry-wait=2"]
+                dns_servers = os.environ.get("CLIPDOCK_DNS_SERVERS", "").strip()
+                if dns_servers:
+                    # Android active-network DNS (respects VPN/Private DNS), no hardcoded public DNS.
+                    args.append(f"--async-dns-server={dns_servers}")
                 if CA_CERT and os.path.exists(CA_CERT):
                     args.insert(0, f"--ca-certificate={CA_CERT}")
                 opts["external_downloader"] = {"default": ARIA2C_BIN}
@@ -745,7 +787,11 @@ def _handle_download(req: dict[str, Any]) -> None:
                 if _CANCEL_FLAGS.get(job_id):
                     raise JobCancelled()
                 if use_fallback_fmt:
+                    # Refresh metadata/signed URL (fresh extract below) but keep
+                    # .part/.ytdl so resume continues instead of restarting at zero.
                     for leftover in work_dir.iterdir():
+                        if leftover.suffix in (".part", ".ytdl") or leftover.name.endswith(".part"):
+                            continue
                         try:
                             leftover.unlink()
                         except Exception:
@@ -830,6 +876,10 @@ def _handle_telegram_rpc(req: dict[str, Any]) -> None:
                 res = _TG_MANAGER.verify_code(str(req["code"]))
             elif cmd == "tg_verify_2fa":
                 res = _TG_MANAGER.verify_2fa(str(req["password"]))
+            elif cmd == "tg_qr_start":
+                res = _TG_MANAGER.qr_login_start(int(req.get("api_id") or 0), str(req.get("api_hash") or ""))
+            elif cmd == "tg_qr_wait":
+                res = _TG_MANAGER.qr_login_wait()
             elif cmd == "tg_logout":
                 res = _TG_MANAGER.logout()
             else:
@@ -844,6 +894,7 @@ def main() -> None:
         "type": "ready",
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "telethon_available": _TG_MANAGER.is_telethon_available(),
+        "telethon_error": telethon_import_error() or "",
     })
 
     for raw_line in sys.stdin:

@@ -37,6 +37,19 @@ class LocalStudioServer(
         private const val TAG = "LocalStudioServer"
     }
 
+    // Per-launch loopback auth token: other apps on the phone cannot call the API,
+    // Telegram login, updater or library endpoints without it.
+    val authToken: String = java.security.SecureRandom().let { rng ->
+        ByteArray(24).also { rng.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun tokenOk(query: Map<String, String>, headers: Map<String, String>): Boolean {
+        val supplied = headers["x-clipdock-token"] ?: query["token"] ?: return false
+        return java.security.MessageDigest.isEqual(
+            supplied.toByteArray(Charsets.UTF_8), authToken.toByteArray(Charsets.UTF_8)
+        )
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
 
@@ -116,9 +129,13 @@ class LocalStudioServer(
         socket: Socket,
         out: OutputStream
     ) {
-        // Static UI assets bundled inside APK
+        // Static UI assets bundled inside APK (token-gated; MainActivity passes it)
         if (method == "GET" && (path == "/" || path == "/index.html")) {
-            serveAsset(out, "www/index.html", "text/html; charset=utf-8")
+            if (!tokenOk(query, headers)) {
+                writeJson(out, 401, JSONObject().put("detail", "Unauthorized").toString())
+                return
+            }
+            serveIndexWithToken(out)
             return
         }
         if (method == "GET" && path == "/favicon.ico") {
@@ -127,9 +144,18 @@ class LocalStudioServer(
             return
         }
         if (method == "GET" && path.startsWith("/static/")) {
+            if (!tokenOk(query, headers)) {
+                writeJson(out, 401, JSONObject().put("detail", "Unauthorized").toString())
+                return
+            }
             val rel = path.removePrefix("/static/").replace("..", "")
             val ext = rel.substringAfterLast('.', "")
             serveAsset(out, "www/$rel", engine.mimeTypeForExt(ext))
+            return
+        }
+
+        if (path.startsWith("/api/") && !tokenOk(query, headers)) {
+            writeJson(out, 401, JSONObject().put("detail", "Unauthorized").toString())
             return
         }
 
@@ -185,6 +211,13 @@ class LocalStudioServer(
                     val req = JSONObject(String(body, Charsets.UTF_8))
                     writeJson(out, 200, engine.telegramVerify2fa(cleanJsonStr(req, "password")).toString())
                 }
+                method == "POST" && path == "/api/telegram/qr-start" -> {
+                    val req = JSONObject(String(body, Charsets.UTF_8))
+                    writeJson(out, 200, engine.telegramQrStart(req.optInt("api_id", 0), cleanJsonStr(req, "api_hash")).toString())
+                }
+                method == "POST" && path == "/api/telegram/qr-wait" -> {
+                    writeJson(out, 200, engine.telegramQrWait().toString())
+                }
                 method == "POST" && path == "/api/telegram/logout" -> {
                     writeJson(out, 200, engine.telegramLogout().toString())
                 }
@@ -202,6 +235,9 @@ class LocalStudioServer(
                 }
                 method == "GET" && path == "/api/app-update/progress" -> {
                     writeJson(out, 200, engine.updater.getDownloadProgressJson().toString())
+                }
+                method == "POST" && path == "/api/app-update/cancel" -> {
+                    writeJson(out, 200, engine.updater.cancelDownload().toString())
                 }
                 method == "POST" && path == "/api/app-update/install" -> {
                     val req = JSONObject(String(body, Charsets.UTF_8))
@@ -387,6 +423,25 @@ class LocalStudioServer(
         }
     }
 
+    private fun serveIndexWithToken(out: OutputStream) {
+        try {
+            var html = context.assets.open("www/index.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            html = html.replace("/static/styles.css", "/static/styles.css?token=$authToken")
+                .replace("/static/app.js", "/static/app.js?token=$authToken")
+            val inject = "<script>window.__CLIPDOCK_TOKEN='$authToken';" +
+                "(function(){var t=window.__CLIPDOCK_TOKEN;var f=window.fetch;" +
+                "window.fetch=function(u,o){o=o||{};o.headers=Object.assign({},o.headers||{},{'X-ClipDock-Token':t});return f(u,o);};" +
+                "var ES=window.EventSource;window.EventSource=function(u){return new ES(u+(u.indexOf('?')>=0?'&':'?')+'token='+t);};" +
+                "function fix(n){if(!n||!n.querySelectorAll)return;n.querySelectorAll('a[href^=\"/api/\"],video[src^=\"/api/\"],audio[src^=\"/api/\"],img[src^=\"/api/\"]').forEach(function(e){var a=e.tagName==='A'?'href':'src';var v=e.getAttribute(a);if(v&&v.indexOf('token=')<0)e.setAttribute(a,v+(v.indexOf('?')>=0?'&':'?')+'token='+t);});}" +
+                "new MutationObserver(function(ms){ms.forEach(function(m){m.addedNodes.forEach(fix);if(m.target)fix(m.target.parentNode||document);});}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['href','src']});" +
+                "document.addEventListener('DOMContentLoaded',function(){fix(document);});})();</script>"
+            html = html.replace("</head>", "$inject</head>")
+            writeBytes(out, 200, "OK", "text/html; charset=utf-8", html.toByteArray(Charsets.UTF_8))
+        } catch (_: Exception) {
+            writeJson(out, 500, JSONObject().put("detail", "UI asset missing").toString())
+        }
+    }
+
     private fun serveAsset(out: OutputStream, assetPath: String, contentType: String) {
         try {
             val bytes = context.assets.open(assetPath).use { it.readBytes() }
@@ -447,6 +502,7 @@ class LocalStudioServer(
         val reason = when (status) {
             200 -> "OK"
             400 -> "Bad Request"
+            401 -> "Unauthorized"
             404 -> "Not Found"
             else -> "Error"
         }

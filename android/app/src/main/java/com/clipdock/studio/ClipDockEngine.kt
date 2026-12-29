@@ -172,6 +172,7 @@ class ClipDockEngine(private val context: Context) {
             engineReady = true
             initError = null
 
+            warmWorker.registerNetworkCallback()
             // Boot persistent warm Python worker in background so first link starts with 0.0s cold-boot overhead
             scope.launch {
                 val warmed = warmWorker.ensureStarted()
@@ -227,12 +228,62 @@ class ClipDockEngine(private val context: Context) {
     // ------------------------------------------------------------------
     // Telegram Account Session RPCs (Local On-Device Telethon MTProto)
     // ------------------------------------------------------------------
+    /** Plain-language failure classification. Raw extractor text never reaches the UI. */
+    fun classifyError(raw: String?): Pair<String, String> {
+        val low = (raw ?: "").lowercase()
+        return when {
+            low.contains("errno 7") || low.contains("no address associated") ||
+                low.contains("name or service not known") || low.contains("temporary failure in name resolution") ->
+                "dns" to "Network/DNS problem: this phone could not resolve the site address. Check internet, VPN and Private DNS settings, then tap Retry."
+            low.contains("timed out") || low.contains("timeout") || low.contains("connection reset") ||
+                low.contains("errno 103") || low.contains("errno 104") || low.contains("broken pipe") ->
+                "timeout" to "Network connection dropped or timed out. Check internet/VPN, then tap Retry. Partial download is kept for resume."
+            low.contains("http error 403") || low.contains("403 forbidden") || low.contains("http 403") ->
+                "forbidden" to "Site refused the download (403). Link may be expired or login-only. Copy a fresh public link and retry."
+            low.contains("http error 404") || low.contains("404 not found") || low.contains("http 404") ->
+                "not_found" to "Link not found (404). It may be deleted or copied incomplete. Check the link and retry."
+            low.contains("drm") ->
+                "drm" to "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
+            low.contains("sign in") || low.contains("login") || low.contains("private") || low.contains("cookies") ->
+                "private" to "This link is private or needs sign-in. Only publicly accessible links are supported."
+            low.contains("requested format") || low.contains("no video formats") || low.contains("format is not available") ->
+                "format" to "Chosen quality is not available for this link. Retry with Best or a lower quality."
+            low.contains("ffmpeg") || low.contains("merging") || low.contains("postprocessing") ->
+                "merge" to "Downloaded parts could not be merged (ffmpeg). Retry, or choose MP4/Best format."
+            low.contains("no space") || low.contains("storage") && low.contains("full") ->
+                "storage" to "Phone storage is full. Free space, then tap Retry."
+            low.contains("expired") || low.contains("410") ->
+                "expired" to "This temporary link has expired. Copy a fresh link and retry."
+            else -> "unknown" to (raw?.replace("ERROR:", "")?.trim()?.take(220)?.ifBlank { null }
+                ?: "Download failed. Tap Retry; partial download is kept for resume.")
+        }
+    }
+
+    /**
+     * Android-native DNS preflight (parallel with worker start). Returns ms taken,
+     * or -1 when Android itself cannot resolve, which separates phone-network DNS
+     * failure from embedded-Python resolver failure.
+     */
+    fun dnsPreflightMs(url: String): Long {
+        val host = try { URI(url).host } catch (_: Exception) { null } ?: return -1L
+        val started = System.currentTimeMillis()
+        val future = java.util.concurrent.Executors.newSingleThreadExecutor().submit<Boolean> {
+            try { InetAddress.getAllByName(host).isNotEmpty() } catch (_: Exception) { false }
+        }
+        return try {
+            if (future.get(4, java.util.concurrent.TimeUnit.SECONDS)) System.currentTimeMillis() - started else -1L
+        } catch (_: Exception) {
+            future.cancel(true); -1L
+        }
+    }
+
     fun telegramStatus(): JSONObject {
         return try {
             warmWorker.call("tg_status", JSONObject(), timeoutSec = 25)
         } catch (e: Exception) {
             JSONObject()
                 .put("telethon_available", warmWorker.telethonAvailable)
+                .put("telethon_error", warmWorker.telethonError ?: JSONObject.NULL)
                 .put("configured", false)
                 .put("connected", false)
                 .put("error", e.message ?: "Starting Telegram runtime...")
@@ -253,6 +304,18 @@ class ClipDockEngine(private val context: Context) {
 
     fun telegramVerify2fa(password: String): JSONObject {
         return warmWorker.call("tg_verify_2fa", JSONObject().put("password", password), timeoutSec = 35)
+    }
+
+    fun telegramQrStart(apiId: Int, apiHash: String): JSONObject {
+        return warmWorker.call(
+            "tg_qr_start",
+            JSONObject().put("api_id", apiId).put("api_hash", apiHash),
+            timeoutSec = 35
+        )
+    }
+
+    fun telegramQrWait(): JSONObject {
+        return warmWorker.call("tg_qr_wait", JSONObject(), timeoutSec = 20)
     }
 
     fun telegramLogout(): JSONObject {
@@ -528,7 +591,7 @@ class ClipDockEngine(private val context: Context) {
                     setRequestProperty("Accept", "*/*")
                     setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                     if (cleanRef != null) setRequestProperty("Referer", cleanRef)
-                    if (cleanCookie != null) setRequestProperty("Cookie", cleanCookie)
+                    if (cleanCookie != null && sameHost(currentUrl, rawUrl)) setRequestProperty("Cookie", cleanCookie)
                     if (method == "GET") setRequestProperty("Range", "bytes=0-0")
                 }
                 val code = conn.responseCode
@@ -585,6 +648,13 @@ class ClipDockEngine(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun sameHost(a: String, b: String): Boolean {
+        val ha = try { URI(a).host?.lowercase() } catch (_: Exception) { null }
+        val hb = try { URI(b).host?.lowercase() } catch (_: Exception) { null }
+        if (ha == null || hb == null) return false
+        return ha == hb || ha.endsWith(".$hb") || hb.endsWith(".$ha")
     }
 
     private fun extractFilenameFromHeadersOrUrl(contentDisp: String, urlStr: String, contentType: String): String {
@@ -652,6 +722,8 @@ class ClipDockEngine(private val context: Context) {
             .put("aria2c_available", aria2cReady)
             .put("warm_worker_ready", warmWorker.isReady)
             .put("telethon_available", warmWorker.telethonAvailable)
+            .put("telethon_error", warmWorker.telethonError ?: JSONObject.NULL)
+            .put("dns_servers", JSONArray(warmWorker.currentDnsServers()))
             .put("is_android", true)
             .put("init_error", initError ?: JSONObject.NULL)
             .put("active_jobs", activeCount)
@@ -833,16 +905,37 @@ class ClipDockEngine(private val context: Context) {
                 .put("subtitles", JSONArray())
         }
 
-        // Primary fast-path: Persistent Warm Python Worker (0.00s cold boot, Telegram + TikTok multi-host!)
+        // Primary fast-path: warm worker, DNS preflight in parallel (latency diagnostics).
+        val inspectStarted = System.currentTimeMillis()
+        val dnsFuture = java.util.concurrent.Executors.newSingleThreadExecutor()
+            .submit<Long> { dnsPreflightMs(url) }
         if (warmWorker.ensureStarted(waitTimeoutMs = 15_000L)) {
-            return warmWorker.call(
-                "inspect",
-                JSONObject()
-                    .put("url", url)
-                    .put("platform", platform)
-                    .put("platform_label", platformLabelDefault),
-                timeoutSec = 45
-            )
+            val payload = JSONObject()
+                .put("url", url)
+                .put("platform", platform)
+                .put("platform_label", platformLabelDefault)
+            try {
+                val result = warmWorker.call("inspect", payload, timeoutSec = 40)
+                val dnsMs = try { dnsFuture.get(1, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { -1L }
+                result.put("diagnostics", JSONObject()
+                    .put("inspect_ms", System.currentTimeMillis() - inspectStarted)
+                    .put("dns_ms", dnsMs)
+                    .put("warm_worker", true))
+                return result
+            } catch (e: Exception) {
+                val (kind, plain) = classifyError(e.message)
+                if (kind == "dns") {
+                    // Android resolves but Python did not (or vice versa): refresh
+                    // resolv.conf via worker restart and retry exactly once.
+                    warmWorker.restartIfIdle()
+                    try {
+                        return warmWorker.call("inspect", payload, timeoutSec = 40)
+                    } catch (e2: Exception) {
+                        throw IllegalArgumentException(classifyError(e2.message).second)
+                    }
+                }
+                throw IllegalArgumentException(plain)
+            }
         }
 
         // Fallback path if warm worker failed to start (legacy YoutubeDL subprocess)
@@ -860,15 +953,7 @@ class ClipDockEngine(private val context: Context) {
             YoutubeDL.getInstance().execute(request)
         } catch (e: Exception) {
             val rawMsg = ANSI_REGEX.replace(e.message ?: "Inspection failed", "")
-            val low = rawMsg.lowercase()
-            when {
-                low.contains("drm") -> throw IllegalArgumentException("This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media.")
-                low.contains("sign in") || low.contains("logged-in") || low.contains("login") || low.contains("private") || low.contains("cookies") ->
-                    throw IllegalArgumentException("This link requires sign-in or is private. Only publicly accessible links are supported.")
-                low.contains("unsupported url") || low.contains("no video formats") ->
-                    throw IllegalArgumentException("No downloadable public media was found at this URL.")
-                else -> throw IllegalArgumentException("Could not inspect link: ${rawMsg.replace("ERROR:", "").trim().take(220)}")
-            }
+            throw IllegalArgumentException(classifyError(rawMsg).second)
         }
 
         val rawOut = resp.out.trim()
@@ -1331,6 +1416,11 @@ class ClipDockEngine(private val context: Context) {
                         "--retry-wait=1"
                     )
                     if (caFile.exists()) cmd.add("--ca-certificate=${caFile.absolutePath}")
+                    val activeDns = warmWorker.currentDnsServers()
+                    if (activeDns.isNotEmpty()) {
+                        cmd.add("--async-dns=true")
+                        cmd.add("--async-dns-server=${activeDns.joinToString(",")}")
+                    }
                     if (!referer.isNullOrBlank()) cmd.add("--referer=$referer")
                     if (!cookie.isNullOrBlank()) {
                         cmd.add("--header")
@@ -1535,7 +1625,7 @@ class ClipDockEngine(private val context: Context) {
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                 if (cleanRef != null) setRequestProperty("Referer", cleanRef)
-                if (cleanCookie != null) setRequestProperty("Cookie", cleanCookie)
+                if (cleanCookie != null && sameHost(currentUrl, targetUrl)) setRequestProperty("Cookie", cleanCookie)
                 if (existingBytes > 0L) setRequestProperty("Range", "bytes=$existingBytes-")
             }
             val code = attempt.responseCode
@@ -2148,10 +2238,12 @@ class ClipDockEngine(private val context: Context) {
                 val caFile = File(context.noBackupFilesDir, "youtubedl-android/packages/python/usr/etc/tls/cert.pem")
                 if (caFile.exists()) {
                     // addCommands appends after YoutubeDL.executeImpl's options so both --ca-certificate and --summary-interval=1 apply together
+                    val activeDns = warmWorker.currentDnsServers()
+                    val dnsArg = if (activeDns.isNotEmpty()) " --async-dns=true --async-dns-server=${activeDns.joinToString(",")}" else ""
                     addCommands(
                         listOf(
                             "--downloader-args",
-                            "aria2c:--ca-certificate=${caFile.absolutePath} --summary-interval=1 -x 16 -s 16 -j 16 -k 1M --file-allocation=none --max-tries=3 --retry-wait=1"
+                            "aria2c:--ca-certificate=${caFile.absolutePath} --summary-interval=1 -x 16 -s 16 -j 16 -k 1M --file-allocation=none --max-tries=3 --retry-wait=1$dnsArg"
                         )
                     )
                 }
@@ -2551,9 +2643,11 @@ class ClipDockEngine(private val context: Context) {
     }
 
     private fun markJobFailed(job: JSONObject, message: String) {
+        val (kind, plain) = classifyError(message)
         job.put("status", "failed")
             .put("stage_label", "Failed")
-            .put("error", message)
+            .put("error_kind", kind)
+            .put("error", plain)
             .put("speed_text", "")
             .put("eta_seconds", JSONObject.NULL)
         emitJob(job)

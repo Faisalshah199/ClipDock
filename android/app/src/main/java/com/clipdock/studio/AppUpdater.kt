@@ -33,9 +33,9 @@ class AppUpdater(private val context: Context) {
     fun currentVersionName(): String {
         return try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
-            info.versionName ?: "3.0.0"
+            info.versionName ?: "3.2.1"
         } catch (_: Exception) {
-            "3.0.0"
+            "3.2.1"
         }
     }
 
@@ -44,14 +44,14 @@ class AppUpdater(private val context: Context) {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
         } catch (_: Exception) {
-            4L
+            7L
         }
     }
 
     fun getConfiguredRepo(): String {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_REPO, "")?.trim() ?: ""
-        return saved.ifEmpty { DEFAULT_REPO }
+        // Locked to the official repo: a saved/backup-restored value must never
+        // repoint the self-updater at another publisher.
+        return DEFAULT_REPO
     }
 
     fun setConfiguredRepo(repoInput: String): String {
@@ -64,11 +64,8 @@ class AppUpdater(private val context: Context) {
         if (cleaned.isNotEmpty() && !REPO_REGEX.matches(cleaned)) {
             throw IllegalArgumentException("Enter a valid GitHub repository in owner/repo format.")
         }
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_REPO, cleaned)
-            .apply()
-        return cleaned
+        // Repo is locked; ignore attempts to repoint the updater.
+        return DEFAULT_REPO
     }
 
     fun getConfigJson(): JSONObject {
@@ -123,7 +120,8 @@ class AppUpdater(private val context: Context) {
         val rel = JSONObject(body)
         val tagName = rel.optString("tag_name").trim()
         val latestVer = tagName.removePrefix("v").removePrefix("V")
-        val notes = rel.optString("body", "").take(600)
+        val fullNotes = rel.optString("body", "")
+        val notes = fullNotes.take(600)
 
         var apkUrl = ""
         var apkName = ""
@@ -136,17 +134,21 @@ class AppUpdater(private val context: Context) {
                 val a = assets.optJSONObject(i) ?: continue
                 val name = a.optString("name")
                 val dl = a.optString("browser_download_url")
-                if (name.endsWith(".apk", ignoreCase = true) && apkUrl.isEmpty()) {
-                    apkUrl = dl
-                    apkName = name
-                    apkSize = a.optLong("size", 0L)
+                if (name.endsWith(".apk", ignoreCase = true) && !name.contains("debug", ignoreCase = true)) {
+                    val better = apkUrl.isEmpty() ||
+                        (latestVer.isNotEmpty() && name.contains(latestVer) && !apkName.contains(latestVer))
+                    if (better) {
+                        apkUrl = dl
+                        apkName = name
+                        apkSize = a.optLong("size", 0L)
+                    }
                 } else if (name.endsWith(".sha256", ignoreCase = true) || name.equals("SHA256SUMS", ignoreCase = true)) {
                     shaAssetUrl = dl
                 }
             }
         }
 
-        var expectedSha = SHA256_REGEX.find(notes)?.groupValues?.get(1)?.lowercase() ?: ""
+        var expectedSha = SHA256_REGEX.find(fullNotes)?.groupValues?.get(1)?.lowercase() ?: ""
         if (expectedSha.isEmpty() && shaAssetUrl.isNotEmpty()) {
             expectedSha = fetchSha256FromAsset(shaAssetUrl, apkName)
         }
@@ -164,6 +166,7 @@ class AppUpdater(private val context: Context) {
             .put("expected_sha256", expectedSha)
             .put("release_notes", notes)
             .put("published_at", rel.optString("published_at"))
+            .put("release_url", rel.optString("html_url", "https://github.com/$repo/releases/latest"))
             .put("can_install_apks", canInstallPackages())
     }
 
@@ -171,6 +174,12 @@ class AppUpdater(private val context: Context) {
     @Volatile private var dlBytes: Long = 0L
     @Volatile private var dlTotal: Long = 0L
     @Volatile private var dlStage: String = "Idle"
+    @Volatile private var dlCancel: Boolean = false
+
+    fun cancelDownload(): JSONObject {
+        dlCancel = true
+        return JSONObject().put("status", "cancelling").put("active", dlActive)
+    }
 
     fun getDownloadProgressJson(): JSONObject {
         val pct = if (dlTotal > 0L) ((dlBytes.toDouble() / dlTotal) * 100.0).coerceIn(0.0, 100.0) else 0.0
@@ -221,6 +230,13 @@ class AppUpdater(private val context: Context) {
         updatesDir.mkdirs()
         val target = File(updatesDir, "ClipDock-update.apk")
         val exp = expectedSha256?.trim()?.lowercase() ?: ""
+        if (!SHA256_REGEX.matches(exp)) {
+            throw SecurityException(
+                "Update checksum missing from GitHub release. In-app install refused; " +
+                    "open the GitHub release in browser instead."
+            )
+        }
+        dlCancel = false
 
         // Reuse already-downloaded & SHA-verified cached APK if it matches!
         if (exp.isNotEmpty() && target.exists() && target.length() > 1_000_000L) {
@@ -267,7 +283,12 @@ class AppUpdater(private val context: Context) {
             conn.inputStream.use { input ->
                 target.outputStream().use { out ->
                     val buf = ByteArray(65536)
+                    val deadline = System.currentTimeMillis() + 20 * 60 * 1000L
                     while (true) {
+                        if (dlCancel) throw InterruptedException("Update download cancelled.")
+                        if (System.currentTimeMillis() > deadline) {
+                            throw IllegalStateException("Update download timed out after 20 minutes. Tap Update to retry (cached partial is discarded).")
+                        }
                         val n = input.read(buf)
                         if (n <= 0) break
                         digest.update(buf, 0, n)
@@ -279,7 +300,7 @@ class AppUpdater(private val context: Context) {
 
             dlStage = "Verifying SHA-256 & signature…"
             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (exp.isNotEmpty() && actualSha != exp) {
+            if (actualSha != exp) {
                 target.delete()
                 throw SecurityException("APK SHA-256 integrity check failed. Update aborted.")
             }
@@ -314,12 +335,21 @@ class AppUpdater(private val context: Context) {
             apkFile.delete()
             throw SecurityException("Update APK package name mismatch (${archiveInfo.packageName}).")
         }
+        val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.longVersionCode
+        } else {
+            @Suppress("DEPRECATION") archiveInfo.versionCode.toLong()
+        }
+        if (archiveCode <= currentVersionCode()) {
+            apkFile.delete()
+            throw SecurityException("Update APK is not newer than installed ClipDock (versionCode $archiveCode).")
+        }
 
         // Verify signing certificate matches the installed ClipDock release signature
         val installedInfo = pm.getPackageInfo(context.packageName, flags)
         val installedDigests = extractCertDigests(installedInfo)
         val archiveDigests = extractCertDigests(archiveInfo)
-        if (installedDigests.isNotEmpty() && archiveDigests.isNotEmpty() && installedDigests.intersect(archiveDigests).isEmpty()) {
+        if (installedDigests.isEmpty() || archiveDigests.isEmpty() || installedDigests.intersect(archiveDigests).isEmpty()) {
             apkFile.delete()
             throw SecurityException("Update APK signature does not match ClipDock's release key.")
         }

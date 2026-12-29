@@ -23,7 +23,7 @@ Fast, standalone Android media studio & download manager — with a synced FastA
 Configure signing via environment variables (or gitignored `android/local.properties`):
 
 ```bash
-export CLIPDOCK_KEYSTORE_PATH="/path/to/release.keystore"
+export CLIPDOCK_STORE_FILE="/path/to/release.keystore"
 export CLIPDOCK_STORE_PASSWORD="..."
 export CLIPDOCK_KEY_ALIAS="clipdock"
 export CLIPDOCK_KEY_PASSWORD="..."
