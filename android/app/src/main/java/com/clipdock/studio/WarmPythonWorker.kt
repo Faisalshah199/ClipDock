@@ -28,7 +28,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.2.1"
+        private const val WORKER_ASSET_STAMP = "3.2.2"
     }
 
     private data class PendingCall(
@@ -110,8 +110,13 @@ class WarmPythonWorker(private val context: Context) {
                 ?: return emptyList()
             val net = cm.activeNetwork ?: return emptyList()
             val lp: LinkProperties = cm.getLinkProperties(net) ?: return emptyList()
-            lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
+            val raw = lp.dnsServers.mapNotNull { it.hostAddress?.substringBefore('%') }
                 .filter { it.isNotBlank() }.distinct()
+            // Prefer IPv4 nameservers first (avoids 5-10s stalls on broken IPv6 routers),
+            // while keeping IPv6 nameservers right after for IPv6-only/NAT64 networks.
+            val v4 = raw.filter { !it.contains(':') }
+            val v6 = raw.filter { it.contains(':') }
+            v4 + v6
         } catch (_: Exception) {
             emptyList()
         }
@@ -121,7 +126,7 @@ class WarmPythonWorker(private val context: Context) {
         if (servers.isEmpty()) return
         try {
             val etc = File(pythonHome, "etc").apply { mkdirs() }
-            val body = servers.joinToString("\n") { "nameserver $it" } + "\noptions timeout:5 attempts:2\n"
+            val body = servers.joinToString("\n") { "nameserver $it" } + "\noptions timeout:2 attempts:2\n"
             val target = File(etc, "resolv.conf")
             if (!target.exists() || target.readText() != body) target.writeText(body)
         } catch (e: Exception) {

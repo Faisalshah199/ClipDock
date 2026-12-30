@@ -270,6 +270,57 @@ class TelegramSessionManager:
     def is_telethon_available(self) -> bool:
         return _import_telethon() is not None
 
+    def _run_async(self, coro):
+        asyncio.set_event_loop(self._loop)
+        return self._loop.run_until_complete(coro)
+
+    @staticmethod
+    def _normalize_phone(raw_phone: str) -> str:
+        cleaned = re.sub(r"[\s\-()]+", "", (raw_phone or "").strip())
+        if cleaned.startswith("00") and len(cleaned) > 6:
+            cleaned = "+" + cleaned[2:]
+        if cleaned and not cleaned.startswith("+"):
+            if cleaned.startswith("0"):
+                raise ValueError(
+                    "Include your country code starting with + (for example +923001234567, not 03001234567)."
+                )
+            cleaned = "+" + cleaned
+        if not re.match(r"^\+[0-9]{7,16}$", cleaned):
+            raise ValueError("Enter a valid phone number with country code (e.g. +923001234567).")
+        return cleaned
+
+    @staticmethod
+    def _friendly_tg_error(exc: Exception) -> str:
+        name = type(exc).__name__
+        msg = str(exc) or name
+        low = msg.lower()
+        if "ApiIdInvalid" in name or "api_id" in low and "invalid" in low:
+            return "Invalid API ID or API Hash. Double-check both values from my.telegram.org/apps (no extra spaces)."
+        if "PhoneNumberInvalid" in name or "phone_number_invalid" in low:
+            return "Invalid phone number. Include your country code starting with + (e.g. +923001234567)."
+        if "PhoneNumberBanned" in name:
+            return "Telegram reported this phone number is restricted/banned."
+        if "SendCodeUnavailable" in name or "PhoneNumberFlood" in name or "sms" in low and "blocked" in low:
+            return "Telegram blocked code sending for this phone/API right now. Use QR Login instead (no SMS needed), or try again later."
+        if "FloodWait" in name or "wait of" in low:
+            sec = getattr(exc, "seconds", None)
+            wait_txt = f"{sec} seconds" if sec else "a few minutes"
+            return f"Telegram rate-limited login attempts. Wait {wait_txt} and try again."
+        if "PhoneCodeInvalid" in name:
+            return "Incorrect login code. Check the latest 5-digit code in your official Telegram app."
+        if "PhoneCodeExpired" in name:
+            return "Login code expired. Tap Send Telegram Code to request a fresh code."
+        if "PasswordHashInvalid" in name:
+            return "Incorrect Telegram Two-Step Verification (2FA) password."
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)) or any(
+            k in low for k in ("timed out", "timeout", "connection", "network", "unreachable", "reset by peer", "errno")
+        ):
+            return (
+                "Could not reach Telegram servers (your carrier or ISP may be blocking Telegram MTProto). "
+                "Turn on a VPN and tap Send Telegram Code or QR Login."
+            )
+        return msg[:220]
+
     async def _ensure_client(self, api_id: Optional[int] = None, api_hash: Optional[str] = None):
         mods = _import_telethon()
         if mods is None:
@@ -278,10 +329,15 @@ class TelegramSessionManager:
                 + (telethon_import_error() or "unknown import error")
             )
         TelegramClient = mods[0]
+        from telethon.network.connection import (
+            ConnectionTcpAbridged,
+            ConnectionTcpFull,
+            ConnectionTcpObfuscated,
+        )
 
         cfg = self._load_config()
         aid = int(api_id or cfg.get("api_id") or 0)
-        ahash = str(api_hash or cfg.get("api_hash") or "").strip()
+        ahash = str(api_hash or cfg.get("api_hash") or "").strip().strip("'\"")
         if not aid or not ahash:
             raise ValueError("Telegram API ID and API Hash are not configured. Set them in Settings → Telegram.")
 
@@ -289,7 +345,7 @@ class TelegramSessionManager:
             try:
                 if self._client.is_connected():
                     return self._client
-                await self._client.connect()
+                await asyncio.wait_for(self._client.connect(), timeout=10)
                 return self._client
             except Exception:
                 try:
@@ -312,19 +368,38 @@ class TelegramSessionManager:
                 saved = sfile.read_text(encoding="utf-8").strip()
             session_arg = StringSession(saved or None)
             self._string_session_file = sfile
-        self._client = TelegramClient(
-            session_arg,
-            aid,
-            ahash,
-            device_model="ClipDock Studio",
-            system_version="Android",
-            app_version="3.2.1",
-            connection_retries=3,
-            timeout=20,
-        )
-        await self._client.connect()
-        self._persist_string_session()
-        return self._client
+
+        # Try Obfuscated2 first (best resilience on carriers that throttle plain MTProto),
+        # then Abridged, then Full — each bounded to 9s so we never exceed Android RPC timeout.
+        last_conn_err: Optional[Exception] = None
+        for conn_cls in (ConnectionTcpObfuscated, ConnectionTcpAbridged, ConnectionTcpFull):
+            client = TelegramClient(
+                session_arg,
+                aid,
+                ahash,
+                connection=conn_cls,
+                receive_updates=False,
+                device_model="ClipDock Studio",
+                system_version="Android",
+                app_version="3.2.2",
+                connection_retries=1,
+                retry_delay=1,
+                timeout=8,
+                use_ipv6=False,
+            )
+            try:
+                await asyncio.wait_for(client.connect(), timeout=9)
+                self._client = client
+                self._persist_string_session()
+                return self._client
+            except Exception as exc:
+                last_conn_err = exc
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+        raise last_conn_err or ConnectionError("Unable to connect to Telegram servers.")
 
     def _persist_string_session(self) -> None:
         sfile = getattr(self, "_string_session_file", None)
@@ -367,7 +442,7 @@ class TelegramSessionManager:
             }
 
         try:
-            res = self._loop.run_until_complete(_check())
+            res = self._run_async(_check())
             return {
                 "telethon_available": True,
                 "configured": True,
@@ -384,19 +459,19 @@ class TelegramSessionManager:
                 "connected": False,
                 "user_name": None,
                 "username": None,
-                "phone_masked": self._mask_phone(cfg.get("phone", "")),
-                "error": str(exc)[:180],
+                "saved_api_id": cfg.get("api_id"),
+                "phone_masked": self._mask_phone(cfg.get("phone", "")) if cfg.get("phone") else None,
+                "error": self._friendly_tg_error(exc),
             }
 
     def send_code(self, api_id: int, api_hash: str, phone: str) -> dict[str, Any]:
         cfg = self._load_config()
         api_id = int(api_id or cfg.get("api_id") or 0)
-        clean_hash = (api_hash or "").strip() or str(cfg.get("api_hash") or "")
-        clean_phone = (phone or "").strip() or str(cfg.get("phone") or "")
+        clean_hash = (api_hash or "").strip().strip("'\"") or str(cfg.get("api_hash") or "")
+        raw_phone = (phone or "").strip() or str(cfg.get("phone") or "")
         if int(api_id) <= 0 or len(clean_hash) < 16:
-            raise ValueError("Enter a valid Telegram API ID (number) and API Hash from my.telegram.org.")
-        if not re.match(r"^\+?[0-9\s\-]{7,20}$", clean_phone):
-            raise ValueError("Enter your phone number with country code (e.g. +923001234567).")
+            raise ValueError("Enter a valid numeric Telegram API ID and 32-character API Hash from my.telegram.org.")
+        clean_phone = self._normalize_phone(raw_phone)
 
         self._save_config({"api_id": int(api_id), "api_hash": clean_hash, "phone": clean_phone})
 
@@ -411,21 +486,29 @@ class TelegramSessionManager:
             if await client.is_user_authorized():
                 me = await client.get_me()
                 return {"status": "already_connected", "user_name": getattr(me, "first_name", "User")}
-            sent = await client.send_code_request(clean_phone)
+            sent = await asyncio.wait_for(client.send_code_request(clean_phone), timeout=15)
             self._pending_auth = {
                 "phone": clean_phone,
                 "phone_code_hash": sent.phone_code_hash,
             }
-            return {"status": "code_sent", "phone_masked": self._mask_phone(clean_phone)}
+            self._persist_string_session()
+            sent_type = type(getattr(sent, "type", None)).__name__
+            via = "your official Telegram app (chat from 'Telegram')" if "App" in sent_type else "SMS/Telegram"
+            return {"status": "code_sent", "phone_masked": self._mask_phone(clean_phone), "via": via}
 
-        return self._loop.run_until_complete(_send())
+        try:
+            return self._run_async(_send())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._friendly_tg_error(exc)) from exc
 
     def verify_code(self, code: str) -> dict[str, Any]:
         clean_code = re.sub(r"[^0-9]", "", code or "")
         if not clean_code:
             raise ValueError("Enter the verification code sent to your Telegram app.")
         if not self._pending_auth.get("phone_code_hash"):
-            raise ValueError("No pending login code. Tap 'Send Code' first.")
+            raise ValueError("No pending login code. Tap 'Send Telegram Code' first.")
 
         mods = _import_telethon()
         SessionPasswordNeededError = mods[1]
@@ -433,10 +516,13 @@ class TelegramSessionManager:
         async def _verify():
             client = await self._ensure_client()
             try:
-                await client.sign_in(
-                    phone=self._pending_auth["phone"],
-                    code=clean_code,
-                    phone_code_hash=self._pending_auth["phone_code_hash"],
+                await asyncio.wait_for(
+                    client.sign_in(
+                        phone=self._pending_auth["phone"],
+                        code=clean_code,
+                        phone_code_hash=self._pending_auth["phone_code_hash"],
+                    ),
+                    timeout=15,
                 )
             except SessionPasswordNeededError:
                 return {"status": "2fa_required"}
@@ -446,7 +532,12 @@ class TelegramSessionManager:
             name = " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip()
             return {"status": "connected", "user_name": name or "Telegram User", "username": getattr(me, "username", None)}
 
-        return self._loop.run_until_complete(_verify())
+        try:
+            return self._run_async(_verify())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._friendly_tg_error(exc)) from exc
 
     def verify_2fa(self, password: str) -> dict[str, Any]:
         if not password:
@@ -454,19 +545,24 @@ class TelegramSessionManager:
 
         async def _verify_pw():
             client = await self._ensure_client()
-            await client.sign_in(password=password)
+            await asyncio.wait_for(client.sign_in(password=password), timeout=15)
             self._pending_auth.clear()
             self._persist_string_session()
             me = await client.get_me()
             name = " ".join(p for p in [getattr(me, "first_name", ""), getattr(me, "last_name", "")] if p).strip()
             return {"status": "connected", "user_name": name or "Telegram User", "username": getattr(me, "username", None)}
 
-        return self._loop.run_until_complete(_verify_pw())
+        try:
+            return self._run_async(_verify_pw())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._friendly_tg_error(exc)) from exc
 
     def qr_login_start(self, api_id: int, api_hash: str) -> dict[str, Any]:
         cfg = self._load_config()
         api_id = int(api_id or cfg.get("api_id") or 0)
-        clean_hash = (api_hash or "").strip() or str(cfg.get("api_hash") or "")
+        clean_hash = (api_hash or "").strip().strip("'\"") or str(cfg.get("api_hash") or "")
         if api_id <= 0 or len(clean_hash) < 16:
             raise ValueError("QR login still needs your own API ID and API Hash from my.telegram.org (one time).")
         self._save_config({"api_id": api_id, "api_hash": clean_hash, "phone": cfg.get("phone", "")})
@@ -475,16 +571,21 @@ class TelegramSessionManager:
             client = await self._ensure_client(api_id, clean_hash)
             if await client.is_user_authorized():
                 return {"status": "already_connected"}
-            qr = await client.qr_login()
+            qr = await asyncio.wait_for(client.qr_login(), timeout=15)
             self._qr_login = qr
             return {"status": "qr_ready", "qr_url": qr.url}
 
-        return self._loop.run_until_complete(_start())
+        try:
+            return self._run_async(_start())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._friendly_tg_error(exc)) from exc
 
     def qr_login_wait(self) -> dict[str, Any]:
         qr = getattr(self, "_qr_login", None)
         if qr is None:
-            raise ValueError("No QR login in progress. Tap QR login first.")
+            raise ValueError("No QR login in progress. Tap QR Login first.")
 
         async def _wait():
             try:
@@ -502,16 +603,21 @@ class TelegramSessionManager:
             return {"status": "connected", "user_name": name or "Telegram User",
                     "username": getattr(me, "username", None)}
 
-        return self._loop.run_until_complete(_wait())
+        try:
+            return self._run_async(_wait())
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(self._friendly_tg_error(exc)) from exc
 
     def logout(self) -> dict[str, Any]:
         async def _out():
             if self._client is not None:
                 try:
                     if not self._client.is_connected():
-                        await self._client.connect()
+                        await asyncio.wait_for(self._client.connect(), timeout=6)
                     if await self._client.is_user_authorized():
-                        await self._client.log_out()
+                        await asyncio.wait_for(self._client.log_out(), timeout=6)
                 except Exception:
                     pass
                 try:
@@ -521,18 +627,19 @@ class TelegramSessionManager:
                 self._client = None
 
         try:
-            self._loop.run_until_complete(_out())
+            self._run_async(_out())
         except Exception:
             pass
 
         self._pending_auth.clear()
+        self._qr_login = None
         for p in self.state_dir.glob("*"):
             try:
                 if p.is_file():
                     p.unlink()
             except Exception:
                 pass
-        return {"status": "logged_out", "connected": False}
+        return {"status": "logged_out", "connected": False, "configured": False}
 
     async def _resolve_message(self, target: dict[str, Any]):
         client = await self._ensure_client()
@@ -653,7 +760,7 @@ class TelegramSessionManager:
                 _, entity, msg = await self._resolve_message(target)
                 return self._describe_message(target, entity, msg)
 
-            return self._loop.run_until_complete(_insp())
+            return self._run_async(_insp())
 
         # Otherwise use fast zero-login public embed for public channels
         return inspect_public_embed(url)
@@ -726,4 +833,4 @@ class TelegramSessionManager:
             meta["downloaded_path"] = str(out_path)
             return meta
 
-        return self._loop.run_until_complete(_dl())
+        return self._run_async(_dl())

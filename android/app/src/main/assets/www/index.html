@@ -769,7 +769,7 @@
     <div class="player-dialog settings-dialog">
       <div class="player-header">
         <div class="player-title-wrap">
-          <span class="tag tag-solid mono">v3.2.1</span>
+          <span class="tag tag-solid mono">v3.2.2</span>
           <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
         </div>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
@@ -788,7 +788,7 @@
 
           <details class="tg-help-drawer">
             <summary class="extras-summary">
-              <span>What are API ID &amp; API Hash? How to get them safely</span>
+              <span>What are API ID &amp; API Hash? How to get &amp; disconnect safely</span>
               <svg class="chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="6 9 12 15 18 9" />
               </svg>
@@ -802,7 +802,7 @@
                 <li>Copy your numeric <strong>App api_id</strong> and 32-character <strong>App api_hash</strong> below.</li>
               </ol>
               <p><strong>Honest limit:</strong> Public t.me posts need no login or API keys. Private chats and large files need your own Telegram login, and Telegram requires your own api_id/api_hash for that. ClipDock cannot safely embed shared credentials. This is one-time; the session is reused after that.</p>
-              <p><strong>Safety &amp; Risks:</strong> Credentials stay strictly on your phone (<code>0600</code> private storage) and you can revoke access anytime in Telegram &rarr; Settings &rarr; Devices. Never share your API Hash with others, and avoid aggressive bulk scraping (normal personal downloads are fine).</p>
+              <p><strong>How to disconnect / remove API:</strong> Tap <strong>Disconnect &amp; Clear Local API/Session</strong> (or <strong>Clear Saved API Keys</strong>) below to log out and wipe all saved keys &amp; session files from your phone. You can also revoke access anytime in official Telegram &rarr; <strong>Settings &rarr; Devices &rarr; Terminate Session</strong>. Note: Telegram&rsquo;s <code>my.telegram.org</code> does not provide a delete-app button once created, but terminating active sessions and clearing local keys leaves the unused app ID/hash completely inactive with zero account access.</p>
             </div>
           </details>
 
@@ -825,6 +825,7 @@
               <button id="tgSendCodeBtn" type="button" class="btn btn-primary btn-sm">Send Telegram Code</button>
               <button id="tgQrBtn" type="button" class="btn btn-secondary btn-sm">QR Login</button>
               <a class="btn btn-secondary btn-sm" href="https://my.telegram.org/apps" target="_blank" rel="noopener">Open my.telegram.org</a>
+              <button id="tgClearConfigBtn" type="button" class="btn btn-danger-ghost btn-sm hidden">Clear Saved API Keys</button>
             </div>
           </div>
 
@@ -850,7 +851,7 @@
           </div>
 
           <div id="tgConnectedActions" class="settings-btn-row hidden">
-            <button id="tgLogoutBtn" type="button" class="btn btn-danger-ghost btn-sm">Disconnect Telegram</button>
+            <button id="tgLogoutBtn" type="button" class="btn btn-danger-ghost btn-sm">Disconnect &amp; Clear Local API/Session</button>
           </div>
         </section>
 
@@ -861,7 +862,7 @@
               <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
               <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
             </div>
-            <span id="appVerLabel" class="tag mono">v3.2.1</span>
+            <span id="appVerLabel" class="tag mono">v3.2.2</span>
           </div>
 
           <div class="settings-form-grid">

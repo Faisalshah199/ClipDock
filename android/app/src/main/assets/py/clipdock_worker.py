@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -19,6 +20,63 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
+
+# Fast IPv4-first Happy Eyeballs connect: eliminates 12-20s dead-IPv6 stalls on mobile/Wi-Fi
+# routers while still succeeding on IPv6-only (NAT64) carriers.
+_ORIG_CREATE_CONNECTION = socket.create_connection
+
+
+def _happy_eyeballs_create_connection(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: Any = None,
+    **kwargs: Any,
+) -> socket.socket:
+    if source_address is not None:
+        return _ORIG_CREATE_CONNECTION(address, timeout=timeout, source_address=source_address, **kwargs)
+    host, port = address
+    eff_timeout = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError:
+        return _ORIG_CREATE_CONNECTION(address, timeout=timeout, source_address=source_address, **kwargs)
+    v4 = [i for i in infos if i[0] == socket.AF_INET]
+    v6 = [i for i in infos if i[0] == socket.AF_INET6]
+    if not v4 or not v6:
+        # Single-stack host or IPv6-only NAT64 network: let original path run directly
+        return _ORIG_CREATE_CONNECTION(address, timeout=timeout, source_address=source_address, **kwargs)
+    ordered = []
+    for idx in range(max(len(v4), len(v6))):
+        if idx < len(v4):
+            ordered.append(v4[idx])
+        if idx < len(v6):
+            ordered.append(v6[idx])
+    first_budget = min(2.5, float(eff_timeout)) if (eff_timeout is not None and float(eff_timeout) > 0) else 2.5
+    last_err: Optional[OSError] = None
+    for idx, (af, socktype, proto, _, sa) in enumerate(ordered[:4]):
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            step_t = first_budget if idx < 2 else eff_timeout
+            if step_t is not None:
+                sock.settimeout(step_t)
+            sock.connect(sa)
+            if eff_timeout is not None:
+                sock.settimeout(eff_timeout)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    if last_err is not None:
+        raise last_err
+    return _ORIG_CREATE_CONNECTION(address, timeout=timeout, source_address=source_address, **kwargs)
+
+
+socket.create_connection = _happy_eyeballs_create_connection  # type: ignore[assignment]
 
 # Reserve raw stdout exclusively for JSON-RPC events so yt-dlp/Telethon/libs can never corrupt framing
 _PROTO_OUT = sys.stdout
@@ -127,7 +185,7 @@ def _base_ydl_opts(
         "check_formats": False,
         "updatetime": False,
         "buffersize": 65536,
-        "socket_timeout": 20,
+        "socket_timeout": 15,
         "retries": 10,
         "fragment_retries": 10,
         "extractor_retries": 5,
@@ -170,7 +228,7 @@ def _extract_info_cached(url: str, platform: str = "generic", force_refresh: boo
                 _IN_FLIGHT[url] = threading.Event()
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=28.0)
+        wait_ev.wait(timeout=20.0)
         with _CACHE_LOCK:
             hit = _INFO_CACHE.get(url)
             if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
@@ -202,12 +260,12 @@ def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
 
     last_err: Optional[Exception] = None
     # DNS failures (Errno 7) get bounded backoff retries, second attempt forced IPv4.
-    dns_rounds = [(False, 0.0), (False, 1.5), (True, 3.0)]
+    dns_rounds = [(False, 0.0), (True, 1.0)]
     for ex_args in attempts:
         for round_idx, (force_v4, backoff) in enumerate(dns_rounds):
             if backoff:
                 time.sleep(backoff)
-            opts = {**_base_ydl_opts(platform, ex_args, force_ipv4=force_v4), "skip_download": True, "socket_timeout": 12, "extractor_retries": 2, "retries": 3}
+            opts = {**_base_ydl_opts(platform, ex_args, force_ipv4=force_v4), "skip_download": True, "socket_timeout": 8, "extractor_retries": 2, "retries": 2}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -603,6 +661,7 @@ def _handle_download(req: dict[str, Any]) -> None:
             return
 
         # ---- Standard / Social Media Path via Warm yt-dlp ----
+        emit({"req_id": req_id, "type": "progress", "progress": 1.0, "stage_label": "Connecting to server…"})
         last_emit = [0.0]
         meta_emitted = [False]
 

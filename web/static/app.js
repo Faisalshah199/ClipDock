@@ -253,6 +253,7 @@
     tgPhoneInput: $("tgPhoneInput"),
     tgSendCodeBtn: $("tgSendCodeBtn"),
     tgQrBtn: $("tgQrBtn"),
+    tgClearConfigBtn: $("tgClearConfigBtn"),
     tgCodeWrap: $("tgCodeWrap"),
     tgCodeInput: $("tgCodeInput"),
     tgVerifyCodeBtn: $("tgVerifyCodeBtn"),
@@ -323,7 +324,7 @@
     return { key: "generic", label: "Web" };
   }
 
-  function schedulePrewarm(url) {
+  function schedulePrewarm(url, immediate = false) {
     if (state.prewarmTimer) {
       clearTimeout(state.prewarmTimer);
       state.prewarmTimer = null;
@@ -332,14 +333,19 @@
     if (!cleaned || cleaned === state.lastPrewarmUrl) return;
     if (!/^(https?:\/\/|tg:\/\/)/i.test(cleaned)) return;
     if (DIRECT_FILE_EXT_RE.test(cleaned)) return;
-    state.prewarmTimer = setTimeout(() => {
+    const fire = () => {
       state.lastPrewarmUrl = cleaned;
       fetch("/api/prewarm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url: cleaned }),
       }).catch(() => {});
-    }, 450);
+    };
+    if (immediate) {
+      fire();
+    } else {
+      state.prewarmTimer = setTimeout(fire, 100);
+    }
   }
 
   function updatePlatformChip(url) {
@@ -2025,8 +2031,19 @@
 
     // Restore saved API ID / masked phone; API hash is never sent back to UI.
     if (st?.saved_api_id && dom.tgApiIdInput && !dom.tgApiIdInput.value) dom.tgApiIdInput.value = st.saved_api_id;
-    if (st?.configured && dom.tgApiHashInput) dom.tgApiHashInput.placeholder = "Saved on this phone (leave blank to reuse)";
-    if (st?.phone_masked && dom.tgPhoneInput && !dom.tgPhoneInput.value) dom.tgPhoneInput.placeholder = `Saved: ${st.phone_masked} (leave blank to reuse)`;
+    if (dom.tgApiHashInput) {
+      dom.tgApiHashInput.placeholder = st?.configured
+        ? "Saved on this phone (leave blank to reuse)"
+        : "32-character hex hash";
+    }
+    if (dom.tgPhoneInput && !dom.tgPhoneInput.value) {
+      dom.tgPhoneInput.placeholder = st?.phone_masked
+        ? `Saved: ${st.phone_masked} (leave blank to reuse)`
+        : "+923001234567";
+    }
+    if (dom.tgClearConfigBtn) {
+      dom.tgClearConfigBtn.classList.toggle("hidden", !(st?.configured && !connected));
+    }
     if (!dom.tgStatusBadge) return;
     dom.tgStatusBadge.classList.toggle("tag-ok", connected);
     if (!avail) {
@@ -2078,11 +2095,20 @@
     const phone = (dom.tgPhoneInput?.value || "").trim();
     // Blank fields reuse the one-time saved setup on this phone.
     if ((!apiId && !dom.tgApiHashInput?.placeholder?.startsWith("Saved")) || (!apiHash && !phone && !apiId)) {
-      toast("Enter API ID, API Hash, and Phone Number first (one time).", "err");
+      const msg = "Enter API ID, API Hash, and Phone Number with country code (e.g. +923001234567).";
+      if (dom.tgStatusDetail) {
+        dom.tgStatusDetail.textContent = msg;
+        dom.tgStatusDetail.classList.remove("hidden");
+      }
+      toast(msg, "err");
       return;
     }
     dom.tgSendCodeBtn.disabled = true;
-    dom.tgSendCodeBtn.textContent = "Sending…";
+    dom.tgSendCodeBtn.textContent = "Connecting…";
+    if (dom.tgStatusDetail) {
+      dom.tgStatusDetail.textContent = "Connecting to Telegram servers (trying Obfuscated2 / Abridged)…";
+      dom.tgStatusDetail.classList.remove("hidden");
+    }
     try {
       const res = await fetch("/api/telegram/send-code", {
         method: "POST",
@@ -2098,14 +2124,21 @@
         dom.tgStepCredentials.classList.add("hidden");
         dom.tgCodeWrap.classList.remove("hidden");
         dom.tg2faWrap.classList.add("hidden");
-        dom.tgStatusDetail.textContent = `Verification code sent to ${data.phone_masked || phone}. Check your Telegram app.`;
+        const viaTxt = data.via ? ` via ${data.via}` : "";
+        dom.tgStatusDetail.textContent = `Verification code sent to ${data.phone_masked || phone}${viaTxt}. Check your Telegram app.`;
         dom.tgStatusDetail.classList.remove("hidden");
         dom.tgCodeInput.value = "";
         dom.tgCodeInput.focus();
         toast("Login code sent to your Telegram app", "ok");
       }
     } catch (err) {
-      toast(err.message || "Failed to send Telegram code.", "err");
+      const msg = err.message || "Failed to send Telegram code.";
+      if (dom.tgStatusDetail) {
+        dom.tgStatusDetail.textContent = `Error: ${msg}`;
+        dom.tgStatusDetail.classList.remove("hidden");
+      }
+      if (dom.tgClearConfigBtn) dom.tgClearConfigBtn.classList.remove("hidden");
+      toast(msg, "err");
     } finally {
       dom.tgSendCodeBtn.disabled = false;
       dom.tgSendCodeBtn.textContent = "Send Telegram Code";
@@ -2140,7 +2173,12 @@
         await loadTelegramStatus();
       }
     } catch (err) {
-      toast(err.message || "Code verification failed.", "err");
+      const msg = err.message || "Code verification failed.";
+      if (dom.tgStatusDetail) {
+        dom.tgStatusDetail.textContent = `Error: ${msg}`;
+        dom.tgStatusDetail.classList.remove("hidden");
+      }
+      toast(msg, "err");
     } finally {
       dom.tgVerifyCodeBtn.disabled = false;
       dom.tgVerifyCodeBtn.textContent = "Verify Code";
@@ -2167,7 +2205,12 @@
       toast("Telegram account unlocked!", "ok");
       await loadTelegramStatus();
     } catch (err) {
-      toast(err.message || "2FA verification failed.", "err");
+      const msg = err.message || "2FA verification failed.";
+      if (dom.tgStatusDetail) {
+        dom.tgStatusDetail.textContent = `Error: ${msg}`;
+        dom.tgStatusDetail.classList.remove("hidden");
+      }
+      toast(msg, "err");
     } finally {
       dom.tgVerify2faBtn.disabled = false;
       dom.tgVerify2faBtn.textContent = "Unlock Account";
@@ -2175,15 +2218,20 @@
   }
 
   async function tgLogout() {
-    dom.tgLogoutBtn.disabled = true;
+    if (dom.tgLogoutBtn) dom.tgLogoutBtn.disabled = true;
+    if (dom.tgClearConfigBtn) dom.tgClearConfigBtn.disabled = true;
     try {
       await fetch("/api/telegram/logout", { method: "POST" });
-      toast("Telegram disconnected and local session removed");
+      if (dom.tgApiIdInput) dom.tgApiIdInput.value = "";
+      if (dom.tgApiHashInput) dom.tgApiHashInput.value = "";
+      if (dom.tgPhoneInput) dom.tgPhoneInput.value = "";
+      toast("Telegram disconnected and all local API keys & session files removed", "ok");
       await loadTelegramStatus();
     } catch {
       toast("Could not disconnect Telegram.", "err");
     } finally {
-      dom.tgLogoutBtn.disabled = false;
+      if (dom.tgLogoutBtn) dom.tgLogoutBtn.disabled = false;
+      if (dom.tgClearConfigBtn) dom.tgClearConfigBtn.disabled = false;
     }
   }
 
@@ -2191,6 +2239,10 @@
     const apiId = Number((dom.tgApiIdInput?.value || "").trim());
     const apiHash = (dom.tgApiHashInput?.value || "").trim();
     if (dom.tgQrBtn) { dom.tgQrBtn.disabled = true; dom.tgQrBtn.textContent = "Starting QR…"; }
+    if (dom.tgStatusDetail) {
+      dom.tgStatusDetail.textContent = "Connecting to Telegram for QR Login…";
+      dom.tgStatusDetail.classList.remove("hidden");
+    }
     try {
       const res = await fetch("/api/telegram/qr-start", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -2199,17 +2251,33 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "QR login failed.");
       if (data.status === "already_connected") { toast("Already connected.", "ok"); loadTelegramStatus(); return; }
-      dom.tgStatusDetail.textContent = `Scan with Telegram app (Settings, Devices, Link Desktop Device): ${data.qr_url}`;
+      const qrHref = String(data.qr_url || "");
+      dom.tgStatusDetail.innerHTML =
+        `Approve in Telegram (Settings → Devices → Link Desktop Device) or tap: ` +
+        `<a href="${escapeHtml(qrHref)}" class="btn btn-primary btn-sm" style="display:inline-flex;margin:6px 0;">Open in Telegram App</a> ` +
+        `<span style="word-break:break-all;display:block;opacity:0.85;">${escapeHtml(qrHref)}</span>`;
       dom.tgStatusDetail.classList.remove("hidden");
       for (let i = 0; i < 15; i++) {
         const wr = await fetch("/api/telegram/qr-wait", { method: "POST" });
         const wd = await wr.json();
-        if (wd.status === "connected") { toast("Telegram connected.", "ok"); loadTelegramStatus(); return; }
-        if (wd.status === "2fa_required") { dom.tg2faWrap.classList.remove("hidden"); return; }
+        if (wd.status === "connected") { toast("Telegram connected!", "ok"); loadTelegramStatus(); return; }
+        if (wd.status === "2fa_required") {
+          dom.tgStepCredentials.classList.add("hidden");
+          dom.tg2faWrap.classList.remove("hidden");
+          dom.tgStatusDetail.textContent = "Two-Step Verification enabled. Enter your Telegram cloud password.";
+          return;
+        }
       }
-      toast("QR not scanned yet. Tap QR Login again for a fresh code.", "err");
+      const timeoutMsg = "QR login timed out before approval. Tap QR Login again for a fresh link.";
+      dom.tgStatusDetail.textContent = timeoutMsg;
+      toast(timeoutMsg, "err");
     } catch (err) {
-      toast(err.message || "QR login failed.", "err");
+      const msg = err.message || "QR login failed.";
+      if (dom.tgStatusDetail) {
+        dom.tgStatusDetail.textContent = `Error: ${msg}`;
+        dom.tgStatusDetail.classList.remove("hidden");
+      }
+      toast(msg, "err");
     } finally {
       if (dom.tgQrBtn) { dom.tgQrBtn.disabled = false; dom.tgQrBtn.textContent = "QR Login"; }
     }
@@ -2260,7 +2328,7 @@
         }
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.1"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.2"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2438,6 +2506,7 @@
     }
     if (dom.tgVerify2faBtn) dom.tgVerify2faBtn.addEventListener("click", tgVerify2fa);
     if (dom.tgLogoutBtn) dom.tgLogoutBtn.addEventListener("click", tgLogout);
+    if (dom.tgClearConfigBtn) dom.tgClearConfigBtn.addEventListener("click", tgLogout);
     if (dom.checkAppUpdateBtn) dom.checkAppUpdateBtn.addEventListener("click", checkAppUpdate);
     if (dom.installAppUpdateBtn) dom.installAppUpdateBtn.addEventListener("click", installAppUpdate);
     if (dom.cancelAppUpdateBtn) dom.cancelAppUpdateBtn.addEventListener("click", async () => {
@@ -2482,7 +2551,7 @@
           dom.tgUrlInput.value = text;
           dom.clearTgUrlBtn?.classList.remove("hidden");
           hideAlert();
-          schedulePrewarm(text);
+          schedulePrewarm(text, true);
           toast("Telegram link pasted");
         } else {
           dom.tgUrlInput?.focus();
@@ -2507,6 +2576,15 @@
 
     // Single URL dropbar
     dom.urlInput.addEventListener("input", () => updatePlatformChip(dom.urlInput.value));
+    dom.urlInput.addEventListener("paste", () => {
+      setTimeout(() => {
+        const v = (dom.urlInput.value || "").trim();
+        if (v) {
+          updatePlatformChip(v);
+          schedulePrewarm(v, true);
+        }
+      }, 0);
+    });
     dom.clearUrlBtn.addEventListener("click", () => {
       dom.urlInput.value = "";
       updatePlatformChip("");
@@ -2519,6 +2597,7 @@
       if (text) {
         dom.urlInput.value = text;
         updatePlatformChip(text);
+        schedulePrewarm(text, true);
         hideAlert();
         toast("Link pasted — pre-warming for instant start");
       } else {

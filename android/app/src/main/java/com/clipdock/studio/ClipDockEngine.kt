@@ -127,6 +127,7 @@ class ClipDockEngine(private val context: Context) {
     private val cancelFlags = ConcurrentHashMap<String, Boolean>()
     private val pauseFlags = ConcurrentHashMap<String, Boolean>()
     private val activeNativeProcesses = ConcurrentHashMap<String, Process>()
+    private val dnsPreflightExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val library = CopyOnWriteArrayList<JSONObject>()
     private val sseListeners = CopyOnWriteArrayList<(String) -> Unit>()
 
@@ -148,6 +149,7 @@ class ClipDockEngine(private val context: Context) {
         activeNativeProcesses.clear()
         DownloadForegroundService.stop(context)
         warmWorker.shutdown()
+        dnsPreflightExecutor.shutdownNow()
         scope.cancel()
     }
 
@@ -294,23 +296,23 @@ class ClipDockEngine(private val context: Context) {
         return warmWorker.call(
             "tg_send_code",
             JSONObject().put("api_id", apiId).put("api_hash", apiHash).put("phone", phone),
-            timeoutSec = 35
+            timeoutSec = 45
         )
     }
 
     fun telegramVerifyCode(code: String): JSONObject {
-        return warmWorker.call("tg_verify_code", JSONObject().put("code", code), timeoutSec = 35)
+        return warmWorker.call("tg_verify_code", JSONObject().put("code", code), timeoutSec = 45)
     }
 
     fun telegramVerify2fa(password: String): JSONObject {
-        return warmWorker.call("tg_verify_2fa", JSONObject().put("password", password), timeoutSec = 35)
+        return warmWorker.call("tg_verify_2fa", JSONObject().put("password", password), timeoutSec = 45)
     }
 
     fun telegramQrStart(apiId: Int, apiHash: String): JSONObject {
         return warmWorker.call(
             "tg_qr_start",
             JSONObject().put("api_id", apiId).put("api_hash", apiHash),
-            timeoutSec = 35
+            timeoutSec = 45
         )
     }
 
@@ -907,7 +909,7 @@ class ClipDockEngine(private val context: Context) {
 
         // Primary fast-path: warm worker, DNS preflight in parallel (latency diagnostics).
         val inspectStarted = System.currentTimeMillis()
-        val dnsFuture = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val dnsFuture = dnsPreflightExecutor
             .submit<Long> { dnsPreflightMs(url) }
         if (warmWorker.ensureStarted(waitTimeoutMs = 15_000L)) {
             val payload = JSONObject()
