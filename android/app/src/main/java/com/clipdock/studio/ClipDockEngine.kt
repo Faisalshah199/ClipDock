@@ -246,6 +246,8 @@ class ClipDockEngine(private val context: Context) {
                 "not_found" to "Link not found (404). It may be deleted or copied incomplete. Check the link and retry."
             low.contains("drm") ->
                 "drm" to "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
+            low.contains("not a bot") || low.contains("confirm you") ->
+                "bot_check" to "YouTube asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
             low.contains("sign in") || low.contains("login") || low.contains("private") || low.contains("cookies") ->
                 "private" to "This link is private or needs sign-in. Only publicly accessible links are supported."
             low.contains("requested format") || low.contains("no video formats") || low.contains("format is not available") ->

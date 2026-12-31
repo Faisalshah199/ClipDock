@@ -381,7 +381,7 @@ class TelegramSessionManager:
                 receive_updates=False,
                 device_model="ClipDock Studio",
                 system_version="Android",
-                app_version="3.2.3",
+                app_version="3.2.4",
                 connection_retries=1,
                 retry_delay=1,
                 timeout=8,

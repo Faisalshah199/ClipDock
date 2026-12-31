@@ -156,10 +156,36 @@ def format_speed(bps: Optional[float]) -> str:
 
 
 def _enable_ejs_preprocessed_cache() -> None:
-    """Enable yt-dlp's preprocessed YouTube player cache (cuts QuickJS fallback by 10x) with disk rotation."""
+    """Enable yt-dlp's preprocessed YouTube player cache with self-healing fallback + 2-file rotation."""
     try:
         from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
         EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+
+        # Self-healing wrapper: if QuickJS ever fails on a cached preprocessed player,
+        # purge that cache entry, disable preprocessed cache for this session, and retry raw cleanly.
+        if not getattr(EJSBaseJCP, "_clipdock_safe_wrapped", False):
+            orig_solve = EJSBaseJCP._real_bulk_solve
+
+            def _safe_bulk_solve(self, /, requests):
+                req_list = list(requests)
+                try:
+                    results = list(orig_solve(self, req_list))
+                    if self._ENABLE_PREPROCESSED_PLAYER_CACHE and any(getattr(r, "error", None) for r in results):
+                        raise RuntimeError("Cached preprocessed player produced challenge error")
+                    yield from results
+                except Exception:
+                    if not self._ENABLE_PREPROCESSED_PLAYER_CACHE:
+                        raise
+                    try:
+                        for req in req_list:
+                            self.ie.cache.store(self._CACHE_SECTION, f"player:{req.input.player_url}", None)
+                    except Exception:
+                        pass
+                    EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = False
+                    yield from orig_solve(self, req_list)
+
+            EJSBaseJCP._real_bulk_solve = _safe_bulk_solve  # type: ignore[method-assign]
+            EJSBaseJCP._clipdock_safe_wrapped = True  # type: ignore[attr-defined]
     except Exception:
         pass
     if CACHE_DIR:
@@ -179,12 +205,11 @@ def _enable_ejs_preprocessed_cache() -> None:
 
 _enable_ejs_preprocessed_cache()
 
-YOUTUBE_FAST_ARGS: dict[str, Any] = {
-    "youtube": {"player_client": ["visionos"], "skip": ["hls", "translated_subs"]},
-}
-YOUTUBE_JS_FALLBACK_ARGS: dict[str, Any] = {
-    "youtube": {"player_client": ["tv_samsung", "visionos"], "skip": ["hls", "translated_subs"]},
-}
+# Fallback YouTube clients ONLY if yt-dlp's proven default (tv_samsung, visionos) hits bot/format error
+YOUTUBE_FALLBACK_ARGS: list[dict[str, Any]] = [
+    {"youtube": {"player_client": ["tv_samsung", "web_embedded"], "skip": ["hls", "translated_subs"]}},
+    {"youtube": {"player_client": ["android_vr", "tv"], "skip": ["hls", "translated_subs"]}},
+]
 
 
 def _is_youtube_url(url: str, platform: str = "") -> bool:
@@ -206,10 +231,9 @@ def _base_ydl_opts(
     extra_extractor_args: Optional[dict[str, Any]] = None,
     force_ipv4: bool = False,
 ) -> dict[str, Any]:
-    # Default YouTube to zero-JS visionos (~1.0s start, 144p-2160p, zero QuickJS overhead);
-    # fallback attempts pass YOUTUBE_JS_FALLBACK_ARGS (tv_samsung,visionos with cached EJS).
+    # Proven v3.2.2 default: never force visionos-only (triggers YouTube bot check on mobile NAT IPs).
     ex_args: dict[str, Any] = {
-        "youtube": {"player_client": ["visionos"], "skip": ["hls", "translated_subs"]},
+        "youtube": {"skip": ["hls", "translated_subs"]},
     }
     if extra_extractor_args:
         for k, v in extra_extractor_args.items():
@@ -243,12 +267,9 @@ def _base_ydl_opts(
         opts["ffmpeg_location"] = FFMPEG_PATH
     if CACHE_DIR:
         opts["cachedir"] = CACHE_DIR
-    yt_clients = (ex_args.get("youtube") or {}).get("player_client") or []
-    needs_js = not (len(yt_clients) == 1 and yt_clients[0] == "visionos")
-    if needs_js:
-        rts = _js_runtimes()
-        if rts:
-            opts["js_runtimes"] = rts
+    rts = _js_runtimes()
+    if rts:
+        opts["js_runtimes"] = rts
     return opts
 
 
@@ -288,7 +309,7 @@ def _extract_info_cached(url: str, platform: str = "generic", force_refresh: boo
                 _IN_FLIGHT[url] = threading.Event()
 
     if wait_ev is not None:
-        wait_ev.wait(timeout=20.0)
+        wait_ev.wait(timeout=28.0)
         with _CACHE_LOCK:
             hit = _INFO_CACHE.get(url)
             if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
@@ -316,7 +337,7 @@ def _extract_info_cached(url: str, platform: str = "generic", force_refresh: boo
 def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
     attempts: list[Optional[dict[str, Any]]] = [None]
     if _is_youtube_url(url, platform):
-        attempts = [YOUTUBE_FAST_ARGS, YOUTUBE_JS_FALLBACK_ARGS]
+        attempts.extend(YOUTUBE_FALLBACK_ARGS)
     elif _is_tiktok_url(url, platform):
         attempts.extend(TIKTOK_FALLBACK_ARGS)
 
@@ -327,7 +348,7 @@ def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
         for round_idx, (force_v4, backoff) in enumerate(dns_rounds):
             if backoff:
                 time.sleep(backoff)
-            opts = {**_base_ydl_opts(platform, ex_args, force_ipv4=force_v4), "skip_download": True, "socket_timeout": 8, "extractor_retries": 2, "retries": 2}
+            opts = {**_base_ydl_opts(platform, ex_args, force_ipv4=force_v4), "skip_download": True, "socket_timeout": 10, "extractor_retries": 2, "retries": 2}
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=False)
@@ -583,6 +604,8 @@ def _friendly_error(raw: str) -> str:
         return "Network connection dropped or timed out. Check internet/VPN, then tap Retry."
     if "drm" in low:
         return "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
+    if any(k in low for k in ("not a bot", "confirm you're not a bot", "confirm you are not a bot")):
+        return "YouTube asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
     if any(k in low for k in ("sign in", "logged-in", "login required", "private account", "private post", "cookies")):
         return "This link requires sign-in or is private. Only publicly accessible links (or your signed-in Telegram chats) are supported."
     if any(k in low for k in ("no space left", "errno 28", "enospc", "disk full")):
@@ -849,7 +872,8 @@ def _handle_download(req: dict[str, Any]) -> None:
                 else:
                     ev = _IN_FLIGHT.get(url)
             if cached_info is None and ev is not None:
-                ev.wait(timeout=10.0)
+                # Wait long enough for an in-flight QuickJS paste-prewarm to finish instead of running QuickJS twice
+                ev.wait(timeout=28.0)
                 with _CACHE_LOCK:
                     hit = _INFO_CACHE.get(url)
                     if hit and (time.time() - hit[0]) <= INFO_CACHE_TTL:
@@ -891,22 +915,21 @@ def _handle_download(req: dict[str, Any]) -> None:
                         pass
             applied_remote_trim = False
 
-            # Retry chain: preserve .part files on transient network blips; rotate YouTube JS fallback / IPv4 / TikTok hosts
+            # Retry chain: preserve .part files on transient network blips; rotate YouTube fallback clients / IPv4 / TikTok hosts
             retry_configs: list[tuple[Optional[dict[str, Any]], bool, bool]] = []
-            if _is_youtube_url(url, platform):
-                # If zero-JS visionos fails (e.g. 403/restricted), immediately try tv_samsung+visionos with cached EJS
-                retry_configs.append((YOUTUBE_JS_FALLBACK_ARGS, False, False))
-                retry_configs.append((YOUTUBE_JS_FALLBACK_ARGS, True, True))
             if transient_first:
                 # 1st retry: keep exact format selector & .part file on IPv4 after brief backoff
                 retry_configs.append((None, True, False))
+            if _is_youtube_url(url, platform):
+                for yt_fb in YOUTUBE_FALLBACK_ARGS:
+                    retry_configs.append((yt_fb, False, False))
+                    retry_configs.append((yt_fb, True, True))
             if _is_tiktok_url(url, platform):
                 for tk in TIKTOK_FALLBACK_ARGS:
                     retry_configs.append((tk, False, True))
                     retry_configs.append((tk, True, True))
-            if not _is_youtube_url(url, platform):
-                retry_configs.append((None, True, True))
-                retry_configs.append((None, False, True))
+            retry_configs.append((None, True, True))
+            retry_configs.append((None, False, True))
 
             last_retry_err: Exception = first_err
             for extra_ex, use_v4, use_fallback_fmt in retry_configs:
@@ -1015,6 +1038,31 @@ def _handle_telegram_rpc(req: dict[str, Any]) -> None:
         emit({"req_id": req_id, "type": "error", "error": str(exc)[:240]})
 
 
+def _prewarm_yt_ejs_cache_if_cold() -> None:
+    """Silently build YouTube's preprocessed EJS player cache once every 6h if cold, so Video #1 starts fast."""
+    if not CACHE_DIR or not _js_runtimes():
+        return
+    try:
+        cs_dir = Path(CACHE_DIR) / "challenge-solver"
+        if cs_dir.is_dir():
+            now = time.time()
+            for p in cs_dir.iterdir():
+                if p.is_file() and "player" in p.name and p.stat().st_size > 1024 and (now - p.stat().st_mtime) < 21600:
+                    return
+        time.sleep(1.5)
+        with _CACHE_LOCK:
+            if _IN_FLIGHT or _INFO_CACHE:
+                return
+        opts = _base_ydl_opts("youtube")
+        opts["socket_timeout"] = 8
+        opts["retries"] = 1
+        opts["extractor_retries"] = 1
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+    except Exception:
+        pass
+
+
 def main() -> None:
     emit({
         "type": "ready",
@@ -1022,6 +1070,7 @@ def main() -> None:
         "telethon_available": _TG_MANAGER.is_telethon_available(),
         "telethon_error": telethon_import_error() or "",
     })
+    threading.Thread(target=_prewarm_yt_ejs_cache_if_cold, name="yt-ejs-prewarm", daemon=True).start()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

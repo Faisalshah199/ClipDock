@@ -99,7 +99,7 @@ except Exception:
 
 
 def _base_ydl_opts(extra_extractor_args: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    ex_args: dict[str, Any] = {"youtube": {"player_client": ["visionos"], "skip": ["hls", "translated_subs"]}}
+    ex_args: dict[str, Any] = {"youtube": {"skip": ["hls", "translated_subs"]}}
     if extra_extractor_args:
         ex_args.update(extra_extractor_args)
     opts: dict[str, Any] = {
@@ -114,11 +114,9 @@ def _base_ydl_opts(extra_extractor_args: Optional[dict[str, Any]] = None) -> dic
         "fragment_retries": 3,
         "extractor_args": ex_args,
     }
-    yt_clients = (ex_args.get("youtube") or {}).get("player_client") or []
-    if not (len(yt_clients) == 1 and yt_clients[0] == "visionos"):
-        js_runtimes = _detect_js_runtimes()
-        if js_runtimes:
-            opts["js_runtimes"] = js_runtimes
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
     return opts
 
 
