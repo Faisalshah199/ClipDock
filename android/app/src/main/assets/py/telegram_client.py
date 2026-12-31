@@ -355,10 +355,13 @@ class TelegramSessionManager:
         self._entity_cache: dict[Any, Any] = {}
         self._auth_cached_at: float = 0.0
         self._auth_cached_ok: bool = False
+        self._dialogs_loaded: bool = False
         # Dedicated persistent asyncio event loop thread so multiple Telegram downloads,
         # inspects, and status checks run concurrently without blocking each other!
         self._loop = asyncio.new_event_loop()
         self._connect_lock: Optional[asyncio.Lock] = None
+        self._dialogs_lock: Optional[asyncio.Lock] = None
+        self._dl_sem: Optional[asyncio.Semaphore] = None
         self._loop_ready = threading.Event()
         self._loop_thread = threading.Thread(target=self._run_loop_forever, name="clipdock-tg-loop", daemon=True)
         self._loop_thread.start()
@@ -367,8 +370,36 @@ class TelegramSessionManager:
     def _run_loop_forever(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._connect_lock = asyncio.Lock()
+        self._dialogs_lock = asyncio.Lock()
+        self._dl_sem = asyncio.Semaphore(2)
         self._loop_ready.set()
         self._loop.run_forever()
+
+    def warm_connect_background(self) -> None:
+        """Silently warm MTProto TCP connection + entity dialogs on worker startup if already signed in."""
+        cfg = self._load_config()
+        if not (cfg.get("api_id") and cfg.get("api_hash")):
+            return
+        if not self.is_telethon_available():
+            return
+
+        async def _warm():
+            try:
+                client = await self._ensure_client()
+                if not await self._is_authorized_fast(client):
+                    return
+                if not self._dialogs_loaded and self._dialogs_lock is not None:
+                    async with self._dialogs_lock:
+                        if not self._dialogs_loaded:
+                            await asyncio.wait_for(client.get_dialogs(limit=80), timeout=18)
+                            self._dialogs_loaded = True
+            except Exception:
+                pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_warm(), self._loop)
+        except Exception:
+            pass
 
     def _load_config(self) -> dict[str, Any]:
         if not self.config_path.exists():
@@ -511,7 +542,7 @@ class TelegramSessionManager:
                     receive_updates=False,
                     device_model="ClipDock Studio",
                     system_version="Android",
-                    app_version="3.2.5",
+                    app_version="3.2.6",
                     connection_retries=5,
                     request_retries=5,
                     retry_delay=1,
@@ -770,6 +801,7 @@ class TelegramSessionManager:
         self._entity_cache.clear()
         self._auth_cached_ok = False
         self._auth_cached_at = 0.0
+        self._dialogs_loaded = False
         self._qr_login = None
         for p in self.state_dir.glob("*"):
             try:
@@ -783,30 +815,45 @@ class TelegramSessionManager:
         now = time.monotonic()
         if self._auth_cached_ok and client.is_connected() and (now - self._auth_cached_at) < 120.0:
             return True
-        ok = await client.is_user_authorized()
+        ok = await asyncio.wait_for(client.is_user_authorized(), timeout=12)
         self._auth_cached_ok = bool(ok)
         self._auth_cached_at = now
         return bool(ok)
 
-    async def _resolve_message(self, target: dict[str, Any]):
+    async def _resolve_message(self, target: dict[str, Any], on_stage: Optional[Callable[[str], None]] = None):
+        if on_stage:
+            on_stage("Connecting to Telegram…")
         client = await self._ensure_client()
         if not await self._is_authorized_fast(client):
             raise ValueError("Telegram account is not signed in. Connect it in Settings → Telegram first.")
 
+        if on_stage:
+            on_stage("Resolving Telegram chat…")
         entity_ref = target["chat_id"] if target["is_private"] else target["username"]
         entity = self._entity_cache.get(entity_ref)
         if entity is None:
             try:
-                entity = await client.get_entity(entity_ref)
+                entity = await asyncio.wait_for(client.get_entity(entity_ref), timeout=15)
             except Exception:
-                # Refresh dialogs cache so private chats/channels/supergroups resolve cleanly
-                await client.get_dialogs(limit=250)
-                try:
-                    entity = await client.get_entity(entity_ref)
-                except Exception as exc:
-                    raise ValueError(
-                        "Could not access this Telegram chat. Make sure your signed-in Telegram account is a member of this chat."
-                    ) from exc
+                # Deduplicate dialog cache refresh across concurrent jobs (runs at most once per session!)
+                if self._dialogs_lock is None:
+                    self._dialogs_lock = asyncio.Lock()
+                async with self._dialogs_lock:
+                    entity = self._entity_cache.get(entity_ref)
+                    if entity is None:
+                        try:
+                            entity = await asyncio.wait_for(client.get_entity(entity_ref), timeout=10)
+                        except Exception:
+                            if on_stage:
+                                on_stage("Loading Telegram chat list…")
+                            await asyncio.wait_for(client.get_dialogs(limit=120), timeout=20)
+                            self._dialogs_loaded = True
+                            try:
+                                entity = await asyncio.wait_for(client.get_entity(entity_ref), timeout=15)
+                            except Exception as exc:
+                                raise ValueError(
+                                    "Could not access this Telegram chat. Make sure your signed-in Telegram account is a member of this chat."
+                                ) from exc
             self._entity_cache[entity_ref] = entity
 
         if getattr(entity, "noforwards", False):
@@ -815,7 +862,9 @@ class TelegramSessionManager:
                 "ClipDock respects content protection settings."
             )
 
-        msg = await client.get_messages(entity, ids=target["message_id"])
+        if on_stage:
+            on_stage("Fetching message info…")
+        msg = await asyncio.wait_for(client.get_messages(entity, ids=target["message_id"]), timeout=15)
         if not msg:
             raise ValueError(f"Telegram message #{target['message_id']} was not found or was deleted.")
         if getattr(msg, "noforwards", False):
@@ -823,6 +872,42 @@ class TelegramSessionManager:
         if not msg.media:
             raise ValueError("This Telegram message contains text only — no downloadable file or media attached.")
         return client, entity, msg
+
+    @staticmethod
+    def _sniff_file_ext(path: Path) -> Optional[str]:
+        """Inspect magic header bytes so extensionless Telegram files never get misnamed."""
+        try:
+            with open(path, "rb") as f:
+                hdr = f.read(16)
+            if len(hdr) < 4:
+                return None
+            if len(hdr) >= 8 and hdr[4:8] == b"ftyp":
+                return "mp4"
+            if hdr[:4] == b"\x1a\x45\xdf\xa3":
+                return "mkv"
+            if hdr[:4] == b"PK\x03\x04":
+                return "zip"
+            if hdr[:4] == b"Rar!":
+                return "rar"
+            if hdr[:6] == b"7z\xbc\xaf\x27\x1c":
+                return "7z"
+            if hdr[:4] == b"%PDF":
+                return "pdf"
+            if hdr[:3] == b"\xff\xd8\xff":
+                return "jpg"
+            if hdr[:8] == b"\x89PNG\r\n\x1a\n":
+                return "png"
+            if hdr[:4] == b"RIFF" and len(hdr) >= 12 and hdr[8:12] == b"WEBP":
+                return "webp"
+            if hdr[:3] == b"ID3" or hdr[:2] in (b"\xff\xfb", b"\xff\xf3"):
+                return "mp3"
+            if hdr[:4] == b"OggS":
+                return "ogg"
+            if hdr[:4] == b"fLaC":
+                return "flac"
+        except Exception:
+            pass
+        return None
 
     def _describe_message(self, target: dict[str, Any], entity: Any, msg: Any) -> dict[str, Any]:
         mods = _import_telethon()
@@ -840,6 +925,7 @@ class TelegramSessionManager:
         duration = 0.0
         height = None
         media_kind = "file"
+        has_explicit_filename = False
 
         if msg.photo:
             media_kind = "file"
@@ -853,6 +939,7 @@ class TelegramSessionManager:
             for attr in getattr(doc, "attributes", []) or []:
                 if isinstance(attr, DocumentAttributeFilename) and attr.file_name:
                     filename = attr.file_name
+                    has_explicit_filename = True
                 elif isinstance(attr, DocumentAttributeVideo):
                     media_kind = "video"
                     duration = float(getattr(attr, "duration", 0) or 0)
@@ -887,6 +974,7 @@ class TelegramSessionManager:
             "id": f"tg_{target.get('raw_chat_id') or target.get('username')}_{msg.id}",
             "title": title,
             "filename": filename,
+            "has_explicit_filename": has_explicit_filename,
             "uploader": chat_title,
             "platform": "telegram",
             "platform_label": "Telegram (Private)" if target["is_private"] else "Telegram",
@@ -927,7 +1015,7 @@ class TelegramSessionManager:
         on_progress: Optional[Callable[[float, float, int, int, Optional[int]], None]],
         is_cancelled: Optional[Callable[[], bool]],
     ) -> bool:
-        """4-worker pipelined 512 KB chunk MTProto downloader with native libcrypto-C AES-IGE."""
+        """Byte-verified 3-worker pipelined 512 KB MTProto downloader (single borrowed sender, zero sparse holes)."""
         doc = getattr(msg, "document", None)
         if not doc:
             return False
@@ -935,7 +1023,6 @@ class TelegramSessionManager:
         if total < 1024 * 1024:  # < 1 MB: standard download_media is already instant
             return False
 
-        from telethon.errors import FileMigrateError
         from telethon.tl.functions.upload import GetFileRequest
         from telethon.tl.types import InputDocumentFileLocation
 
@@ -947,45 +1034,35 @@ class TelegramSessionManager:
             thumb_size="",
         )
         dc_id = int(getattr(doc, "dc_id", 0) or client.session.dc_id)
-        num_workers = 4 if total >= 4 * 1024 * 1024 else 2
+        num_workers = 3 if total >= 4 * 1024 * 1024 else 2
 
         offsets = list(range(0, total, chunk_size))
         queue: asyncio.Queue[int] = asyncio.Queue()
         for off in offsets:
             queue.put_nowait(off)
 
-        borrowed_senders: list[tuple[int, Any]] = []
-        senders: list[Any] = []
+        # Borrow AT MOST 1 exported sender per download (Telethon shares 1 sender per dc_id).
+        borrowed_sender = None
         try:
-            # Open 1–2 exported DC senders for high-throughput parallel pipelining
-            sender_count = 2 if total >= 8 * 1024 * 1024 else 1
-            for _ in range(sender_count):
-                if dc_id != client.session.dc_id:
-                    s = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=15)
-                    borrowed_senders.append((dc_id, s))
-                    senders.append(s)
-                else:
-                    senders.append(client._sender)
+            if dc_id != client.session.dc_id:
+                sender = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=15)
+                borrowed_sender = sender
+            else:
+                sender = client._sender
         except Exception:
-            for d_id, s in borrowed_senders:
-                try:
-                    await client._return_exported_sender(s)
-                except Exception:
-                    pass
             return False
 
         done_bytes = 0
+        chunks_ok = 0
         t0 = time.monotonic()
         last_emit = 0.0
         samples: list[tuple[float, int]] = [(t0, 0)]
         first_err: list[Exception] = []
 
-        # Pre-open target file for random-access chunk writes
         fh = open(dest, "wb")
         try:
-            async def _worker(wid: int) -> None:
-                nonlocal done_bytes, last_emit
-                sender = senders[wid % len(senders)]
+            async def _worker() -> None:
+                nonlocal done_bytes, chunks_ok, last_emit
                 while not queue.empty() and not first_err:
                     if is_cancelled and is_cancelled():
                         first_err.append(RuntimeError("Cancelled"))
@@ -994,15 +1071,22 @@ class TelegramSessionManager:
                         off = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         return
+                    expected_len = min(chunk_size, total - off)
                     try:
                         req = GetFileRequest(location=location, offset=off, limit=chunk_size)
                         res = await asyncio.wait_for(client._call(sender, req), timeout=25)
+                        # Reject FileCdnRedirect or unexpected short chunks -> let download_media handle CDN/framing!
+                        if type(res).__name__ != "File":
+                            first_err.append(RuntimeError(f"Non-File response: {type(res).__name__}"))
+                            return
                         data = getattr(res, "bytes", b"")
-                        if not data:
-                            continue
+                        if len(data) != expected_len:
+                            first_err.append(RuntimeError(f"Short chunk at {off}: got {len(data)} != {expected_len}"))
+                            return
                         fh.seek(off)
                         fh.write(data)
                         done_bytes += len(data)
+                        chunks_ok += 1
                         now = time.monotonic()
                         if on_progress and (now - last_emit >= 0.22 or done_bytes >= total):
                             last_emit = now
@@ -1016,21 +1100,18 @@ class TelegramSessionManager:
                             eta = int((total - done_bytes) / bps) if bps > 0 else None
                             pct = min(99.5, (done_bytes / total) * 100.0)
                             on_progress(pct, bps, done_bytes, total, eta)
-                    except FileMigrateError as fm:
-                        # Switch DC cleanly via fallback
-                        first_err.append(fm)
-                        return
                     except Exception as exc:
                         first_err.append(exc)
                         return
 
-            tasks = [asyncio.create_task(_worker(i)) for i in range(num_workers)]
+            tasks = [asyncio.create_task(_worker()) for _ in range(num_workers)]
             await asyncio.gather(*tasks)
+            fh.flush()
         finally:
             fh.close()
-            for _, s in borrowed_senders:
+            if borrowed_sender is not None:
                 try:
-                    await client._return_exported_sender(s)
+                    await client._return_exported_sender(borrowed_sender)
                 except Exception:
                     pass
 
@@ -1041,7 +1122,11 @@ class TelegramSessionManager:
             dest.unlink(missing_ok=True)
             return False
 
-        return dest.exists() and dest.stat().st_size >= min(total, total - 1)
+        # Strict byte-exact integrity check (zero sparse holes permitted!)
+        if done_bytes != total or chunks_ok != len(offsets) or not dest.exists() or dest.stat().st_size != total:
+            dest.unlink(missing_ok=True)
+            return False
+        return True
 
     def download_link(
         self,
@@ -1050,8 +1135,9 @@ class TelegramSessionManager:
         on_progress: Optional[Callable[[float, float, int, int, Optional[int]], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         on_meta: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_stage: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
-        """Download Telegram media/file into work_dir via concurrent MTProto (with libcrypto-C) or public embed."""
+        """Download Telegram media/file into work_dir via byte-verified MTProto (with libcrypto-C) or public embed."""
         target = parse_telegram_link(url)
         work_dir = Path(work_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -1095,51 +1181,81 @@ class TelegramSessionManager:
             return _download_public()
 
         async def _dl():
-            client, entity, msg = await self._resolve_message(target)
-            meta = self._describe_message(target, entity, msg)
-            if on_meta:
-                on_meta(meta)
-            safe_ext = re.sub(r"[^a-zA-Z0-9]", "", meta.get("ext") or "bin") or "bin"
-            dest = work_dir / f"source.{safe_ext}"
+            if self._dl_sem is None:
+                self._dl_sem = asyncio.Semaphore(2)
+            if self._dl_sem.locked() and on_stage:
+                on_stage("Queued for Telegram slot…")
+            async with self._dl_sem:
+                client, entity, msg = await self._resolve_message(target, on_stage=on_stage)
+                meta = self._describe_message(target, entity, msg)
+                if on_meta:
+                    on_meta(meta)
+                if on_stage:
+                    on_stage("Downloading from Telegram")
+                safe_ext = re.sub(r"[^a-zA-Z0-9]", "", meta.get("ext") or "bin") or "bin"
+                dest = work_dir / f"source.{safe_ext}"
 
-            # Fast 4-worker parallel 512 KB chunk MTProto path for files >= 1 MB
-            try:
-                fast_ok = await self._fast_parallel_document_download(client, msg, dest, on_progress, is_cancelled)
-                if fast_ok:
-                    meta["downloaded_path"] = str(dest)
-                    meta["transfer_mode"] = f"mtproto-parallel-4x ({telegram_crypto_backend()})"
-                    return meta
-            except RuntimeError as cancel_exc:
-                if "Cancelled" in str(cancel_exc):
-                    raise
+                # Fast byte-verified 3-worker pipelined MTProto path for files >= 1 MB
+                used_mode = ""
+                try:
+                    fast_ok = await self._fast_parallel_document_download(client, msg, dest, on_progress, is_cancelled)
+                    if fast_ok:
+                        used_mode = f"mtproto-parallel-3x ({telegram_crypto_backend()})"
+                except RuntimeError as cancel_exc:
+                    if "Cancelled" in str(cancel_exc):
+                        raise
 
-            # Standard Telethon path (still 260x faster with libcrypto-C!)
-            t0 = time.monotonic()
-            last_emit = [0.0]
-            samples: list[tuple[float, int]] = [(t0, 0)]
+                if not used_mode:
+                    # Official Telethon streaming path (handles CDN decryption & arbitrary chunk sizes at 260x libcrypto-C!)
+                    t0 = time.monotonic()
+                    last_emit = [0.0]
+                    samples: list[tuple[float, int]] = [(t0, 0)]
 
-            def _cb(current: int, total: int):
-                if is_cancelled and is_cancelled():
-                    raise RuntimeError("Cancelled")
-                now = time.monotonic()
-                if on_progress and total > 0 and (now - last_emit[0] >= 0.22 or current >= total):
-                    last_emit[0] = now
-                    samples.append((now, current))
-                    while len(samples) > 2 and (now - samples[0][0]) > 4.0:
-                        samples.pop(0)
-                    dt = max(0.1, now - samples[0][0])
-                    bps = (current - samples[0][1]) / dt
-                    if bps <= 0:
-                        bps = current / max(0.05, now - t0)
-                    eta = int((total - current) / bps) if bps > 0 else None
-                    on_progress((current / total) * 100.0, bps, current, total, eta)
+                    def _cb(current: int, total: int):
+                        if is_cancelled and is_cancelled():
+                            raise RuntimeError("Cancelled")
+                        now = time.monotonic()
+                        if on_progress and total > 0 and (now - last_emit[0] >= 0.22 or current >= total):
+                            last_emit[0] = now
+                            samples.append((now, current))
+                            while len(samples) > 2 and (now - samples[0][0]) > 4.0:
+                                samples.pop(0)
+                            dt = max(0.1, now - samples[0][0])
+                            bps = (current - samples[0][1]) / dt
+                            if bps <= 0:
+                                bps = current / max(0.05, now - t0)
+                            eta = int((total - current) / bps) if bps > 0 else None
+                            on_progress((current / total) * 100.0, bps, current, total, eta)
 
-            out_path = await client.download_media(msg, file=str(dest), progress_callback=_cb)
-            if not out_path or not Path(out_path).exists():
-                raise RuntimeError("Telegram download did not produce a file.")
-            meta["downloaded_path"] = str(out_path)
-            meta["transfer_mode"] = f"mtproto-stream ({telegram_crypto_backend()})"
-            return meta
+                    out_path = await client.download_media(msg, file=str(dest), progress_callback=_cb)
+                    if not out_path or not Path(out_path).exists():
+                        raise RuntimeError("Telegram download did not produce a file.")
+                    dest = Path(out_path)
+                    used_mode = f"mtproto-stream ({telegram_crypto_backend()})"
+
+                # Magic-byte verification if Telegram did not include an explicit filename
+                if not meta.get("has_explicit_filename"):
+                    sniffed = self._sniff_file_ext(dest)
+                    if sniffed and sniffed != safe_ext:
+                        new_dest = work_dir / f"source.{sniffed}"
+                        try:
+                            dest.rename(new_dest)
+                            dest = new_dest
+                            meta["ext"] = sniffed
+                            meta["filename"] = f"telegram_{msg.id}.{sniffed}"
+                            if sniffed in ("mp4", "mkv", "webm", "mov"):
+                                meta["media_kind"] = "video"
+                                meta["is_direct_file"] = False
+                            elif sniffed in ("mp3", "m4a", "ogg", "flac"):
+                                meta["media_kind"] = "audio"
+                                meta["is_audio_only"] = True
+                                meta["is_direct_file"] = False
+                        except Exception:
+                            pass
+
+                meta["downloaded_path"] = str(dest)
+                meta["transfer_mode"] = used_mode
+                return meta
 
         try:
             return self._run_async(_dl())

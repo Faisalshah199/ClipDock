@@ -575,7 +575,7 @@ class ClipDockEngine(private val context: Context) {
     fun prewarmUrl(rawUrl: String): JSONObject {
         val url = extractAndValidateUrl(rawUrl)
         val (platform, _) = detectPlatform(url)
-        if (platform == "file" || looksLikeDirectFileUrl(url)) {
+        if (platform == "file" || looksLikeDirectFileUrl(url) || isInstagramProfileUrl(url)) {
             return JSONObject().put("warmed", true).put("direct_file", true)
         }
         if (!engineReady || !warmWorker.isReady) {
@@ -1281,6 +1281,7 @@ class ClipDockEngine(private val context: Context) {
         req.put("url", url)
 
         val (detectedPlatform, detectedLabel) = detectPlatform(url)
+        val isIgProfile = isInstagramProfileUrl(url)
         val requestedMode = req.optClean("mode", "video")
         val autoDirectFile = requestedMode == "file" || (detectedPlatform == "file" && requestedMode == "video")
         val mode = if (autoDirectFile) "file" else requestedMode
@@ -1288,17 +1289,23 @@ class ClipDockEngine(private val context: Context) {
 
         val platform = if (mode == "file") "file" else req.optClean("platform_hint").ifEmpty { detectedPlatform }
         val platformLabel = if (mode == "file") "Direct File" else detectedLabel
-        val quality = if (mode == "file") "original" else req.optClean("quality", "best")
+        val quality = when {
+            mode == "file" -> "original"
+            isIgProfile -> "HD"
+            else -> req.optClean("quality", "best")
+        }
         val cleanCustomName = req.optClean("custom_filename")
         val cleanTitleHint = req.optClean("title_hint")
-        val container = if (mode == "file") {
-            val hintName = cleanCustomName.ifEmpty {
-                cleanTitleHint.takeIf { !it.startsWith("http") } ?: extractFilenameFromHeadersOrUrl("", url, "application/octet-stream")
+        val container = when {
+            isIgProfile -> "jpg"
+            mode == "file" -> {
+                val hintName = cleanCustomName.ifEmpty {
+                    cleanTitleHint.takeIf { !it.startsWith("http") } ?: extractFilenameFromHeadersOrUrl("", url, "application/octet-stream")
+                }
+                val extFromName = hintName.substringAfterLast('.', "").lowercase()
+                if (extFromName.length in 1..6 && extFromName.all { it.isLetterOrDigit() }) extFromName else "file"
             }
-            val extFromName = hintName.substringAfterLast('.', "").lowercase()
-            if (extFromName.length in 1..6 && extFromName.all { it.isLetterOrDigit() }) extFromName else "file"
-        } else {
-            resolveOutputExt(mode, req.optClean("container", "mp4"))
+            else -> resolveOutputExt(mode, req.optClean("container", "mp4"))
         }
 
         val jobId = UUID.randomUUID().toString().replace("-", "").take(12)

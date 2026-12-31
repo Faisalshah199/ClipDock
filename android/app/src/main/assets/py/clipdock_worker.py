@@ -597,53 +597,45 @@ def _inspect_instagram_profile(url: str) -> dict[str, Any]:
     followers = None
     last_err: Optional[str] = None
 
-    # Strategy 1 & 2: Instagram web_profile_info public API (returns full 1080x1080 profile_pic_url_hd!)
-    api_attempts = [
-        (
-            f"https://i.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}",
-            {
-                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
-                "x-ig-app-id": "936619743392459",
-                "Accept": "*/*",
-                "Referer": f"https://www.instagram.com/{username}/",
+    # Strategy 1 (ZERO 429, works even on VPN/datacenter IPs): Meta Threads shares the exact
+    # scontent-*.cdninstagram.com HD profile avatar for linked Instagram accounts!
+    try:
+        req_th = urllib.request.Request(
+            f"https://www.threads.com/@{urllib.parse.quote(username)}",
+            headers={
+                "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                "Accept": "text/html,application/xhtml+xml",
             },
-        ),
-        (
-            f"https://www.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}",
-            {
-                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-                "x-ig-app-id": "936619743392459",
-                "X-Requested-With": "XMLHttpRequest",
-                "Accept": "application/json, */*",
-                "Referer": f"https://www.instagram.com/{username}/",
-            },
-        ),
-    ]
-    for ep, hdrs in api_attempts:
-        try:
-            req = urllib.request.Request(ep, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-            u = (data.get("data") or {}).get("user") or {}
-            cand_pic = _unescape_ig_url(u.get("profile_pic_url_hd") or u.get("profile_pic_url") or "")
-            if cand_pic.startswith("http"):
-                pic_url = cand_pic
-                full_name = str(u.get("full_name") or "").strip()
-                bio = str(u.get("biography") or "").strip()
-                is_private = bool(u.get("is_private", False))
-                is_verified = bool(u.get("is_verified", False))
-                followers = (u.get("edge_followed_by") or {}).get("count")
-                break
-        except Exception as exc:
-            last_err = str(exc)
+        )
+        with urllib.request.urlopen(req_th, timeout=10) as resp:
+            th_body = resp.read().decode("utf-8", "replace")
+        for pat in (
+            r'"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"',
+            r'"hd_profile_pic_versions"[^}]*"url"\s*:\s*"([^"]+)"',
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+        ):
+            m = re.search(pat, th_body)
+            if m:
+                cand = _unescape_ig_url(m.group(1))
+                if cand.startswith("http") and "cdninstagram.com" in cand and "static.cdninstagram.com" not in cand:
+                    pic_url = cand
+                    break
+        if pic_url and not full_name:
+            mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', th_body)
+            if mt:
+                og_t = _html.unescape(mt.group(1))
+                full_name = og_t.split("(")[0].strip()
+    except Exception as exc:
+        last_err = str(exc)
 
-    # Strategy 3: Public profile HTML page (embedded profile_pic_url_hd JSON or og:image meta tag)
+    # Strategy 2: Single clean public Instagram HTML page (avoids rapid API spam that triggers 429)
     if not pic_url:
         try:
             req = urllib.request.Request(
                 f"https://www.instagram.com/{urllib.parse.quote(username)}/",
                 headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                     "Accept-Language": "en-US,en;q=0.9",
                 },
@@ -667,6 +659,33 @@ def _inspect_instagram_profile(url: str) -> dict[str, Any]:
                 if mt:
                     og_t = _html.unescape(mt.group(1))
                     full_name = og_t.split("(")[0].strip()
+        except Exception as exc:
+            last_err = str(exc)
+
+    # Strategy 3: Instagram web_profile_info JSON API (only if HTML & Threads did not return an avatar)
+    if not pic_url:
+        try:
+            req = urllib.request.Request(
+                f"https://www.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                    "x-ig-app-id": "936619743392459",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Accept": "application/json, */*",
+                    "Referer": f"https://www.instagram.com/{username}/",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            u = (data.get("data") or {}).get("user") or {}
+            cand_pic = _unescape_ig_url(u.get("profile_pic_url_hd") or u.get("profile_pic_url") or "")
+            if cand_pic.startswith("http") and "static.cdninstagram.com" not in cand_pic:
+                pic_url = cand_pic
+                full_name = str(u.get("full_name") or "").strip()
+                bio = str(u.get("biography") or "").strip()
+                is_private = bool(u.get("is_private", False))
+                is_verified = bool(u.get("is_verified", False))
+                followers = (u.get("edge_followed_by") or {}).get("count")
         except Exception as exc:
             last_err = str(exc)
 
@@ -1228,8 +1247,8 @@ def _handle_prewarm(req: dict[str, Any]) -> None:
             emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": meta.get("title", "")}})
             return
         if parse_instagram_profile_url(url):
-            meta = _inspect_instagram_profile(url)
-            emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": meta.get("title", ""), "is_profile_pic": True}})
+            # Do not burn Instagram rate-limit budget during paste prewarm; fetch cleanly on Inspect/Save!
+            emit({"req_id": req_id, "type": "done", "result": {"warmed": False, "is_profile_pic": True}})
             return
         info = _extract_info_cached(url, platform, force_refresh=False)
         emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": str(info.get("title") or "")}})
@@ -1349,12 +1368,16 @@ def _handle_download(req: dict[str, Any]) -> None:
                     "stage_label": "Downloading from Telegram",
                 })
 
+            def _tg_stage(label: str) -> None:
+                emit({"req_id": req_id, "type": "progress", "progress": 2.0, "stage_label": label})
+
             tg_meta = _TG_MANAGER.download_link(
                 url,
                 work_dir,
                 on_progress=_tg_prog,
                 is_cancelled=lambda: _CANCEL_FLAGS.get(job_id, False),
                 on_meta=_tg_meta,
+                on_stage=_tg_stage,
             )
             if _CANCEL_FLAGS.get(job_id):
                 raise JobCancelled()
@@ -1752,6 +1775,7 @@ def main() -> None:
         "ejs_daemon": _PERSISTENT_EJS.available,
     })
     threading.Thread(target=_prewarm_yt_ejs_cache_if_cold, name="yt-ejs-prewarm", daemon=True).start()
+    _TG_MANAGER.warm_connect_background()
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
