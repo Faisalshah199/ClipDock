@@ -155,6 +155,43 @@ def format_speed(bps: Optional[float]) -> str:
     return f"{int(bps)} B/s"
 
 
+def _enable_ejs_preprocessed_cache() -> None:
+    """Enable yt-dlp's preprocessed YouTube player cache (cuts QuickJS fallback by 10x) with disk rotation."""
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+        EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    except Exception:
+        pass
+    if CACHE_DIR:
+        try:
+            cs_dir = Path(CACHE_DIR) / "challenge-solver"
+            if cs_dir.is_dir():
+                player_files = sorted(
+                    (p for p in cs_dir.iterdir() if p.is_file() and "player" in p.name),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for stale in player_files[2:]:
+                    stale.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+_enable_ejs_preprocessed_cache()
+
+YOUTUBE_FAST_ARGS: dict[str, Any] = {
+    "youtube": {"player_client": ["visionos"], "skip": ["hls", "translated_subs"]},
+}
+YOUTUBE_JS_FALLBACK_ARGS: dict[str, Any] = {
+    "youtube": {"player_client": ["tv_samsung", "visionos"], "skip": ["hls", "translated_subs"]},
+}
+
+
+def _is_youtube_url(url: str, platform: str = "") -> bool:
+    u = (url or "").lower()
+    return platform == "youtube" or "youtube.com" in u or "youtu.be" in u
+
+
 def _js_runtimes() -> dict[str, dict[str, str]]:
     rts: dict[str, dict[str, str]] = {}
     if QJS_PATH and os.path.exists(QJS_PATH):
@@ -169,8 +206,10 @@ def _base_ydl_opts(
     extra_extractor_args: Optional[dict[str, Any]] = None,
     force_ipv4: bool = False,
 ) -> dict[str, Any]:
+    # Default YouTube to zero-JS visionos (~1.0s start, 144p-2160p, zero QuickJS overhead);
+    # fallback attempts pass YOUTUBE_JS_FALLBACK_ARGS (tv_samsung,visionos with cached EJS).
     ex_args: dict[str, Any] = {
-        "youtube": {"skip": ["hls", "translated_subs"]},
+        "youtube": {"player_client": ["visionos"], "skip": ["hls", "translated_subs"]},
     }
     if extra_extractor_args:
         for k, v in extra_extractor_args.items():
@@ -204,14 +243,35 @@ def _base_ydl_opts(
         opts["ffmpeg_location"] = FFMPEG_PATH
     if CACHE_DIR:
         opts["cachedir"] = CACHE_DIR
-    rts = _js_runtimes()
-    if rts:
-        opts["js_runtimes"] = rts
+    yt_clients = (ex_args.get("youtube") or {}).get("player_client") or []
+    needs_js = not (len(yt_clients) == 1 and yt_clients[0] == "visionos")
+    if needs_js:
+        rts = _js_runtimes()
+        if rts:
+            opts["js_runtimes"] = rts
     return opts
 
 
 def _is_tiktok_url(url: str, platform: str = "") -> bool:
     return platform == "tiktok" or "tiktok.com" in (url or "").lower()
+
+
+def _has_usable_formats(info: Optional[dict[str, Any]]) -> bool:
+    if not info:
+        return False
+    fmts = info.get("formats") or []
+    if not fmts:
+        return bool(info.get("url"))
+    for f in fmts:
+        ext = (f.get("ext") or "").lower()
+        if ext in ("mhtml", "jpg", "jpeg", "png", "webp"):
+            continue
+        if (f.get("format_note") or "").lower() == "storyboard":
+            continue
+        # None means unknown codec (e.g. Facebook progressive sd/hd MP4) -> valid!
+        if f.get("vcodec") != "none" or f.get("acodec") != "none":
+            return True
+    return False
 
 
 def _extract_info_cached(url: str, platform: str = "generic", force_refresh: bool = False) -> dict[str, Any]:
@@ -255,7 +315,9 @@ def _extract_info_cached(url: str, platform: str = "generic", force_refresh: boo
 
 def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
     attempts: list[Optional[dict[str, Any]]] = [None]
-    if _is_tiktok_url(url, platform):
+    if _is_youtube_url(url, platform):
+        attempts = [YOUTUBE_FAST_ARGS, YOUTUBE_JS_FALLBACK_ARGS]
+    elif _is_tiktok_url(url, platform):
         attempts.extend(TIKTOK_FALLBACK_ARGS)
 
     last_err: Optional[Exception] = None
@@ -273,13 +335,13 @@ def _extract_info_live(url: str, platform: str = "generic") -> dict[str, Any]:
                     entries = [e for e in info["entries"] if e]
                     if entries:
                         info = entries[0]
-                if info:
+                if info and _has_usable_formats(info):
                     return info
                 break
             except Exception as exc:
                 last_err = exc
                 low = str(exc).lower()
-                if any(k in low for k in ("drm", "private account", "private post", "sign in", "login required")):
+                if any(k in low for k in ("drm", "private account", "private post")):
                     break
                 if not _is_dns_error(str(exc)):
                     break
@@ -829,8 +891,12 @@ def _handle_download(req: dict[str, Any]) -> None:
                         pass
             applied_remote_trim = False
 
-            # Retry chain: preserve .part files on transient network blips; rotate IPv4/dual-stack & TikTok hosts
+            # Retry chain: preserve .part files on transient network blips; rotate YouTube JS fallback / IPv4 / TikTok hosts
             retry_configs: list[tuple[Optional[dict[str, Any]], bool, bool]] = []
+            if _is_youtube_url(url, platform):
+                # If zero-JS visionos fails (e.g. 403/restricted), immediately try tv_samsung+visionos with cached EJS
+                retry_configs.append((YOUTUBE_JS_FALLBACK_ARGS, False, False))
+                retry_configs.append((YOUTUBE_JS_FALLBACK_ARGS, True, True))
             if transient_first:
                 # 1st retry: keep exact format selector & .part file on IPv4 after brief backoff
                 retry_configs.append((None, True, False))
@@ -838,8 +904,9 @@ def _handle_download(req: dict[str, Any]) -> None:
                 for tk in TIKTOK_FALLBACK_ARGS:
                     retry_configs.append((tk, False, True))
                     retry_configs.append((tk, True, True))
-            retry_configs.append((None, True, True))
-            retry_configs.append((None, False, True))
+            if not _is_youtube_url(url, platform):
+                retry_configs.append((None, True, True))
+                retry_configs.append((None, False, True))
 
             last_retry_err: Exception = first_err
             for extra_ex, use_v4, use_fallback_fmt in retry_configs:

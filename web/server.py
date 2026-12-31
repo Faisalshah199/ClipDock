@@ -35,7 +35,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="ClipDock Media Studio", version="3.2.2", lifespan=lifespan)
+app = FastAPI(title="ClipDock Media Studio", version="3.2.3", lifespan=lifespan)
 
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,10 +65,10 @@ async def favicon() -> Response:
 
 def _find_local_apk() -> Path:
     candidates = [
-        BASE_DIR.parent / "android" / "ClipDock_v3.2.2.apk",
-        BASE_DIR.parent / "clipdock-android" / "ClipDock_v3.2.2.apk",
-        BASE_DIR.parent / "android" / "ClipDock-v3.2.2.apk",
-        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.2.apk",
+        BASE_DIR.parent / "android" / "ClipDock_v3.2.3.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock_v3.2.3.apk",
+        BASE_DIR.parent / "android" / "ClipDock-v3.2.3.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.3.apk",
     ]
     for p in candidates:
         if p.exists():
@@ -81,8 +81,8 @@ async def health() -> dict[str, Any]:
     apk_path = _find_local_apk()
     return {
         "status": "ok",
-        "app_version": "3.2.2",
-        "version_code": 8,
+        "app_version": "3.2.3",
+        "version_code": 9,
         "yt_dlp_version": yt_dlp.version.__version__,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "aria2c_available": shutil.which("aria2c") is not None,
@@ -103,7 +103,7 @@ async def download_apk() -> FileResponse:
         raise HTTPException(status_code=404, detail="Android APK not built yet.")
     return FileResponse(
         path=str(apk_path),
-        filename="ClipDock_v3.2.2.apk",
+        filename="ClipDock_v3.2.3.apk",
         media_type="application/vnd.android.package-archive",
     )
 
@@ -198,15 +198,15 @@ async def telegram_logout() -> dict[str, Any]:
 
 @app.get("/api/app-update/config")
 async def app_update_config() -> dict[str, Any]:
-    return {"current_version": "3.2.2", "version_code": 8, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
+    return {"current_version": "3.2.3", "version_code": 9, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
 
 
 @app.get("/api/app-update/check")
 async def app_update_check() -> dict[str, Any]:
     return {
         "status": "up_to_date",
-        "current_version": "3.2.2",
-        "latest_version": "3.2.2",
+        "current_version": "3.2.3",
+        "latest_version": "3.2.3",
         "github_repo": "Faisalshah199/ClipDock",
         "update_available": False,
         "message": "In-app APK updates run directly inside the Android app.",
