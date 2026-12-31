@@ -2118,11 +2118,70 @@ body {
 
 .job-thumb-placeholder span {
   font-family: var(--font-mono);
-  font-size: 0.56rem;
+  font-size: 0.49rem;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   text-transform: uppercase;
-  opacity: 0.8;
+  opacity: 0.85;
+  max-width: 100%;
+  padding: 0 3px;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.6rem;
+}
+
+.diag-pill {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  padding: 0.22rem 0.5rem;
+  border-radius: 999px;
+  background: var(--well);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+}
+
+.diag-pill.ok {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+}
+
+.diag-pill.warn {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--danger);
+}
+
+.diag-issue-box {
+  background: color-mix(in srgb, var(--danger) 10%, var(--well));
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  border-radius: var(--radius-md);
+  padding: 0.55rem 0.7rem;
+  margin-bottom: 0.6rem;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.diag-log-box {
+  background: #141311;
+  color: #e9e4da;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0.65rem 0.75rem;
+  font-size: 0.68rem;
+  line-height: 1.48;
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
 }
 
 .vault-thumb-placeholder svg {

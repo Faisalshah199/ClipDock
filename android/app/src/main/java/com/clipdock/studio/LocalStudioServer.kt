@@ -171,6 +171,20 @@ class LocalStudioServer(
                 method == "GET" && path == "/api/health" -> {
                     writeJson(out, 200, engine.healthJson().toString())
                 }
+                method == "GET" && path == "/api/diagnostics" -> {
+                    writeJson(out, 200, engine.diagnosticsSummaryJson().toString())
+                }
+                method == "GET" && path == "/api/diagnostics/report" -> {
+                    val text = engine.diagnosticsReportText()
+                    writeBytes(out, 200, "OK", "text/plain; charset=utf-8", text.toByteArray(Charsets.UTF_8))
+                }
+                method == "POST" && path == "/api/diagnostics/export" -> {
+                    writeJson(out, 200, engine.exportDiagnosticsReport().toString())
+                }
+                method == "POST" && path == "/api/diagnostics/clear" -> {
+                    engine.clearDiagnostics()
+                    writeJson(out, 200, JSONObject().put("cleared", true).toString())
+                }
                 method == "GET" && path == "/api/samples" -> {
                     writeJson(out, 200, "[]")
                 }

@@ -28,7 +28,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.2.4"
+        private const val WORKER_ASSET_STAMP = "3.2.5"
     }
 
     private data class PendingCall(
@@ -77,6 +77,18 @@ class WarmPythonWorker(private val context: Context) {
 
     @Volatile
     var telethonError: String? = null
+        private set
+
+    @Volatile
+    var telegramCrypto: String = "unknown"
+        private set
+
+    @Volatile
+    var ejsDaemonAvailable: Boolean = false
+        private set
+
+    @Volatile
+    var bootMs: Long = 0L
         private set
 
     @Volatile
@@ -248,6 +260,7 @@ class WarmPythonWorker(private val context: Context) {
                     redirectErrorStream(false)
                 }
 
+                val bootStartMs = System.currentTimeMillis()
                 val proc = pb.start()
                 process = proc
                 writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
@@ -287,11 +300,14 @@ class WarmPythonWorker(private val context: Context) {
                                     ytDlpVersion = msg.optString("yt_dlp_version", ytDlpVersion)
                                     telethonAvailable = msg.optBoolean("telethon_available", false)
                                     telethonError = msg.optString("telethon_error", "").ifBlank { null }
+                                    telegramCrypto = msg.optString("telegram_crypto", "unknown")
+                                    ejsDaemonAvailable = msg.optBoolean("ejs_daemon", false)
+                                    bootMs = System.currentTimeMillis() - bootStartMs
                                     lastBootError = null
                                     lastFailedBootMs = 0L
                                     isReady = true
                                     readySignal.complete(true)
-                                    Log.i(TAG, "Warm Python worker ready: yt-dlp=$ytDlpVersion telethon=$telethonAvailable")
+                                    Log.i(TAG, "Warm Python worker ready (${bootMs}ms): yt-dlp=$ytDlpVersion telethon=$telethonAvailable crypto=$telegramCrypto ejs=$ejsDaemonAvailable")
                                     continue
                                 }
                                 val reqId = msg.optString("req_id")

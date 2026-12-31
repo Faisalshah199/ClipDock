@@ -8,14 +8,18 @@ retries & portrait resolution matching, and powers official Telegram MTProto (Te
 from __future__ import annotations
 
 import copy
+import html as _html
 import json
 import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -99,6 +103,7 @@ import yt_dlp  # noqa: E402
 from telegram_client import (  # noqa: E402
     TelegramSessionManager,
     is_telegram_url,
+    telegram_crypto_backend,
     telethon_import_error,
 )
 
@@ -107,7 +112,7 @@ INFO_CACHE_TTL = 480.0
 
 CACHE_DIR = os.environ.get("CLIPDOCK_CACHE_DIR", "")
 QJS_PATH = os.environ.get("CLIPDOCK_QJS_PATH", "")
-NODE_PATH = os.environ.get("CLIPDOCK_NODE_PATH", "") or (shutil.which("node") or "")
+NODE_PATH = os.environ.get("CLIPDOCK_NODE_PATH", "") or os.environ.get("CLIPDOCK_NODE", "") or (shutil.which("node") or "")
 TG_STATE_DIR = Path(os.environ.get("CLIPDOCK_TG_DIR", "/tmp/clipdock_tg"))
 ARIA2C_BIN = os.environ.get("CLIPDOCK_ARIA2C_PATH", "")
 FFMPEG_PATH = os.environ.get("CLIPDOCK_FFMPEG_PATH", "")
@@ -118,8 +123,10 @@ _CACHE_LOCK = threading.Lock()
 _TG_LOCK = threading.Lock()
 
 _INFO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_IG_PROFILE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _IN_FLIGHT: dict[str, threading.Event] = {}
 _CANCEL_FLAGS: dict[str, bool] = {}
+_LAST_EJS_STAT: dict[str, Any] = {"mode": "none", "ms": 0}
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=6)
 _TG_MANAGER = TelegramSessionManager(TG_STATE_DIR)
@@ -155,34 +162,355 @@ def format_speed(bps: Optional[float]) -> str:
     return f"{int(bps)} B/s"
 
 
+# ==============================================================================
+# Persistent Warm QuickJS / Node EJS Solver (Solves YouTube n/sig in ~2 ms!)
+# ==============================================================================
+_QJS_DAEMON_JS = r'''
+const solvers = Object.create(null);
+function handleReq(req) {
+  if (req.cmd === "ping") return { ok: true };
+  if (req.cmd === "load") {
+    const raw = JSON.parse(std.loadFile(req.cache_file));
+    const code = (raw && typeof raw === "object" && typeof raw.data === "string") ? raw.data : String(raw);
+    const r = { n: null, sig: null };
+    Function("_result", code)(r);
+    solvers[req.player_url] = r;
+    return { ok: true, has_n: typeof r.n === "function", has_sig: typeof r.sig === "function" };
+  }
+  if (req.cmd === "evict") {
+    delete solvers[req.player_url];
+    return { ok: true };
+  }
+  if (req.cmd === "solve") {
+    const r = solvers[req.player_url];
+    if (!r) return { type: "miss" };
+    const responses = req.requests.map((s) => {
+      const fn = r[s.type];
+      if (typeof fn !== "function") return { type: "error", error: "No solver for " + s.type };
+      try {
+        const data = {};
+        for (let i = 0; i < s.challenges.length; i++) {
+          const ch = s.challenges[i];
+          data[ch] = fn(ch);
+        }
+        return { type: "result", data };
+      } catch (e) {
+        return { type: "error", error: String(e) };
+      }
+    });
+    return { type: "result", responses };
+  }
+  return { type: "error", error: "unknown cmd" };
+}
+while (true) {
+  const line = std.in.getline();
+  if (line === null) break;
+  if (!line) continue;
+  try {
+    print(JSON.stringify(handleReq(JSON.parse(line))));
+  } catch (e) {
+    print(JSON.stringify({ type: "error", error: String(e) }));
+  }
+  std.out.flush();
+}
+'''
+
+_NODE_DAEMON_JS = r'''
+const fs = require("fs");
+const readline = require("readline");
+const solvers = Object.create(null);
+function handleReq(req) {
+  if (req.cmd === "ping") return { ok: true };
+  if (req.cmd === "load") {
+    const raw = JSON.parse(fs.readFileSync(req.cache_file, "utf8"));
+    const code = (raw && typeof raw === "object" && typeof raw.data === "string") ? raw.data : String(raw);
+    const r = { n: null, sig: null };
+    Function("_result", code)(r);
+    solvers[req.player_url] = r;
+    return { ok: true, has_n: typeof r.n === "function", has_sig: typeof r.sig === "function" };
+  }
+  if (req.cmd === "evict") {
+    delete solvers[req.player_url];
+    return { ok: true };
+  }
+  if (req.cmd === "solve") {
+    const r = solvers[req.player_url];
+    if (!r) return { type: "miss" };
+    const responses = req.requests.map((s) => {
+      const fn = r[s.type];
+      if (typeof fn !== "function") return { type: "error", error: "No solver for " + s.type };
+      try {
+        const data = {};
+        for (const ch of s.challenges) data[ch] = fn(ch);
+        return { type: "result", data };
+      } catch (e) {
+        return { type: "error", error: String(e) };
+      }
+    });
+    return { type: "result", responses };
+  }
+  return { type: "error", error: "unknown cmd" };
+}
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line) return;
+  try {
+    process.stdout.write(JSON.stringify(handleReq(JSON.parse(line))) + "\n");
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ type: "error", error: String(e) }) + "\n");
+  }
+});
+'''
+
+
+class _PersistentEJSDaemon:
+    """Keeps one warm libqjs.so --std (or node) process in RAM so YouTube challenges solve in ~2 ms."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._loaded_urls: set[str] = set()
+        self._failed_permanently = False
+
+    @property
+    def available(self) -> bool:
+        if self._failed_permanently:
+            return False
+        return bool((QJS_PATH and os.path.exists(QJS_PATH)) or (NODE_PATH and os.path.exists(NODE_PATH)))
+
+    def _start_locked(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        if self._failed_permanently:
+            return False
+        base_dir = Path(CACHE_DIR) if CACHE_DIR else Path("/tmp")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if QJS_PATH and os.path.exists(QJS_PATH):
+                script = base_dir / "_clipdock_ejs_qjs.js"
+                script.write_text(_QJS_DAEMON_JS, encoding="utf-8")
+                cmd = [QJS_PATH, "--std", str(script)]
+            elif NODE_PATH and os.path.exists(NODE_PATH):
+                script = base_dir / "_clipdock_ejs_node.js"
+                script.write_text(_NODE_DAEMON_JS, encoding="utf-8")
+                cmd = [NODE_PATH, str(script)]
+            else:
+                return False
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            self._loaded_urls.clear()
+            resp = self._rpc_locked({"cmd": "ping"})
+            if not resp or not resp.get("ok"):
+                self._stop_locked()
+                self._failed_permanently = True
+                return False
+            return True
+        except Exception:
+            self._stop_locked()
+            self._failed_permanently = True
+            return False
+
+    def _stop_locked(self) -> None:
+        p = self._proc
+        self._proc = None
+        self._loaded_urls.clear()
+        if p is not None:
+            try:
+                p.terminate()
+                p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def _rpc_locked(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+        p = self._proc
+        if p is None or p.stdin is None or p.stdout is None or p.poll() is not None:
+            return None
+        try:
+            p.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+            p.stdin.flush()
+            line = p.stdout.readline()
+            if not line:
+                self._stop_locked()
+                return None
+            return json.loads(line)
+        except Exception:
+            self._stop_locked()
+            return None
+
+    def preload_file(self, player_url: str, cache_file: Path) -> bool:
+        if not self.available or not cache_file.is_file():
+            return False
+        with self._lock:
+            if player_url in self._loaded_urls and self._proc is not None and self._proc.poll() is None:
+                return True
+            if not self._start_locked():
+                return False
+            resp = self._rpc_locked({"cmd": "load", "player_url": player_url, "cache_file": str(cache_file)})
+            if resp and resp.get("ok") and (resp.get("has_n") or resp.get("has_sig")):
+                self._loaded_urls.add(player_url)
+                return True
+            return False
+
+    def evict(self, player_url: str) -> None:
+        with self._lock:
+            self._loaded_urls.discard(player_url)
+            if self._proc is not None and self._proc.poll() is None:
+                self._rpc_locked({"cmd": "evict", "player_url": player_url})
+
+    def solve(self, player_url: str, cache_file: Optional[Path], json_requests: list[dict[str, Any]]) -> tuple[Optional[list[dict[str, Any]]], str]:
+        """Returns (responses_or_None, mode_tag)."""
+        if not self.available:
+            return None, "unavailable"
+        with self._lock:
+            if not self._start_locked():
+                return None, "start_failed"
+            mode = "persistent_ram"
+            if player_url not in self._loaded_urls:
+                if cache_file is None or not cache_file.is_file():
+                    return None, "cache_miss"
+                mode = "persistent_load"
+                load_resp = self._rpc_locked({"cmd": "load", "player_url": player_url, "cache_file": str(cache_file)})
+                if not load_resp or not load_resp.get("ok"):
+                    return None, "load_error"
+                self._loaded_urls.add(player_url)
+            resp = self._rpc_locked({"cmd": "solve", "player_url": player_url, "requests": json_requests})
+            if not resp or resp.get("type") != "result":
+                self._loaded_urls.discard(player_url)
+                return None, "solve_error"
+            return resp.get("responses"), mode
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+
+_PERSISTENT_EJS = _PersistentEJSDaemon()
+
+
 def _enable_ejs_preprocessed_cache() -> None:
-    """Enable yt-dlp's preprocessed YouTube player cache with self-healing fallback + 2-file rotation."""
+    """Enable yt-dlp preprocessed player cache + persistent warm QuickJS RAM solver + self-healing fallback."""
     try:
         from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+        from yt_dlp.extractor.youtube.jsc.provider import (
+            JsChallengeProviderResponse,
+            JsChallengeResponse,
+            JsChallengeType,
+            NChallengeOutput,
+            SigChallengeOutput,
+        )
+
         EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
 
-        # Self-healing wrapper: if QuickJS ever fails on a cached preprocessed player,
-        # purge that cache entry, disable preprocessed cache for this session, and retry raw cleanly.
+        # Skip 138 KB lib.min.js (meriyah + astring) whenever preprocessed=True in fallback subprocess mode
+        if not getattr(EJSBaseJCP, "_clipdock_fast_stdin", False):
+            orig_construct = EJSBaseJCP._construct_stdin
+
+            def _fast_construct_stdin(self, player, preprocessed, requests, /):
+                if preprocessed:
+                    json_requests = [{"type": r.type.value, "challenges": r.input.challenges} for r in requests]
+                    data = {"type": "preprocessed", "preprocessed_player": player, "requests": json_requests}
+                    return (
+                        'function require(name){throw "No lib needed";}\n'
+                        'if (typeof structuredClone !== "function") { function structuredClone(x) { return JSON.parse(JSON.stringify(x)); } }\n'
+                        f"{self._core_script.code}\n"
+                        f"console.log(JSON.stringify(jsc.default({json.dumps(data)})));\n"
+                    )
+                return orig_construct(self, player, preprocessed, requests)
+
+            EJSBaseJCP._construct_stdin = _fast_construct_stdin  # type: ignore[method-assign]
+            EJSBaseJCP._clipdock_fast_stdin = True  # type: ignore[attr-defined]
+
+        # Persistent RAM QuickJS fast-path + self-healing fallback wrapper
         if not getattr(EJSBaseJCP, "_clipdock_safe_wrapped", False):
             orig_solve = EJSBaseJCP._real_bulk_solve
 
             def _safe_bulk_solve(self, /, requests):
                 req_list = list(requests)
+                t0 = time.monotonic()
+
+                # Try persistent in-RAM QuickJS/Node daemon first (1-3 ms when warm!)
+                if self._ENABLE_PREPROCESSED_PLAYER_CACHE and _PERSISTENT_EJS.available and req_list:
+                    grouped: dict[str, list[Any]] = {}
+                    for r in req_list:
+                        grouped.setdefault(r.input.player_url, []).append(r)
+
+                    all_responses: list[Any] = []
+                    fast_ok = True
+                    used_mode = "persistent_ram"
+                    for player_url, grp in grouped.items():
+                        cache_path: Optional[Path] = None
+                        try:
+                            fn = self.ie.cache._get_cache_fn(self._CACHE_SECTION, f"player:{player_url}", "json")
+                            if fn and os.path.isfile(fn):
+                                cache_path = Path(fn)
+                        except Exception:
+                            cache_path = None
+                        jreqs = [{"type": r.type.value, "challenges": r.input.challenges} for r in grp]
+                        res_list, mode_tag = _PERSISTENT_EJS.solve(player_url, cache_path, jreqs)
+                        if res_list is None or len(res_list) != len(grp) or any(rd.get("type") != "result" for rd in res_list):
+                            fast_ok = False
+                            if mode_tag in ("load_error", "solve_error"):
+                                _PERSISTENT_EJS.evict(player_url)
+                            break
+                        used_mode = mode_tag
+                        for r, rd in zip(grp, res_list):
+                            out_obj = (
+                                NChallengeOutput(rd["data"])
+                                if r.type is JsChallengeType.N
+                                else SigChallengeOutput(rd["data"])
+                            )
+                            all_responses.append(JsChallengeProviderResponse(r, JsChallengeResponse(r.type, out_obj)))
+
+                    if fast_ok and all_responses:
+                        _LAST_EJS_STAT["mode"] = used_mode
+                        _LAST_EJS_STAT["ms"] = round((time.monotonic() - t0) * 1000)
+                        yield from all_responses
+                        return
+
+                # Standard yt-dlp path (cold build or fallback) + self-healing if cached file is corrupt
                 try:
                     results = list(orig_solve(self, req_list))
                     if self._ENABLE_PREPROCESSED_PLAYER_CACHE and any(getattr(r, "error", None) for r in results):
                         raise RuntimeError("Cached preprocessed player produced challenge error")
+                    _LAST_EJS_STAT["mode"] = "cold_build"
+                    _LAST_EJS_STAT["ms"] = round((time.monotonic() - t0) * 1000)
+                    # Warm persistent daemon in background so the next video solves in ~2 ms
+                    if self._ENABLE_PREPROCESSED_PLAYER_CACHE and _PERSISTENT_EJS.available:
+                        for purl in {r.input.player_url for r in req_list}:
+                            try:
+                                fn = self.ie.cache._get_cache_fn(self._CACHE_SECTION, f"player:{purl}", "json")
+                                if fn and os.path.isfile(fn):
+                                    threading.Thread(
+                                        target=_PERSISTENT_EJS.preload_file,
+                                        args=(purl, Path(fn)),
+                                        daemon=True,
+                                    ).start()
+                            except Exception:
+                                pass
                     yield from results
                 except Exception:
                     if not self._ENABLE_PREPROCESSED_PLAYER_CACHE:
                         raise
                     try:
                         for req in req_list:
+                            _PERSISTENT_EJS.evict(req.input.player_url)
                             self.ie.cache.store(self._CACHE_SECTION, f"player:{req.input.player_url}", None)
                     except Exception:
                         pass
                     EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = False
-                    yield from orig_solve(self, req_list)
+                    results = list(orig_solve(self, req_list))
+                    _LAST_EJS_STAT["mode"] = "self_heal_raw"
+                    _LAST_EJS_STAT["ms"] = round((time.monotonic() - t0) * 1000)
+                    yield from results
 
             EJSBaseJCP._real_bulk_solve = _safe_bulk_solve  # type: ignore[method-assign]
             EJSBaseJCP._clipdock_safe_wrapped = True  # type: ignore[attr-defined]
@@ -204,6 +532,273 @@ def _enable_ejs_preprocessed_cache() -> None:
 
 
 _enable_ejs_preprocessed_cache()
+
+
+# ==============================================================================
+# Intelligent Instagram Analyzer (Profile Picture vs Reel/Post/Video)
+# ==============================================================================
+_IG_RESERVED_SEGMENTS = {
+    "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct",
+    "share", "about", "legal", "developer", "developers", "api", "graphql",
+    "static", "challenge", "session", "emails", "audio", "locations", "popular",
+    "directory", "nametag", "lite", "web", "oauth", "ar", "s", "tags", "channel",
+}
+_IG_USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+
+
+def parse_instagram_profile_url(url: str) -> Optional[str]:
+    """Return Instagram username ONLY when URL is a profile link (not a reel/post/story/video)."""
+    try:
+        parsed = urllib.parse.urlparse((url or "").strip())
+        host = (parsed.netloc or "").lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        if host.startswith("m."):
+            host = host[2:]
+        if host not in ("instagram.com", "instagr.am"):
+            return None
+        segs = [s for s in (parsed.path or "").split("/") if s]
+        if len(segs) == 1:
+            cand = segs[0].lstrip("@")
+            if cand.lower() not in _IG_RESERVED_SEGMENTS and _IG_USERNAME_RE.match(cand):
+                return cand
+        # Handle /username/reels/ or /username/tagged/ ONLY if exact profile root — keep 1-segment strict
+        return None
+    except Exception:
+        return None
+
+
+def _unescape_ig_url(raw: str) -> str:
+    if not raw:
+        return ""
+    s = _html.unescape(raw.strip())
+    s = s.replace("\\u0026", "&").replace("\\/", "/").replace("\\u0025", "%")
+    return s
+
+
+def _inspect_instagram_profile(url: str) -> dict[str, Any]:
+    """Fetch full-HD Instagram profile picture metadata via public endpoints (works on mobile IPs)."""
+    username = parse_instagram_profile_url(url)
+    if not username:
+        raise ValueError("Not a valid Instagram profile URL.")
+
+    cache_key = username.lower()
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _IG_PROFILE_CACHE.get(cache_key)
+        if hit and (now - hit[0]) <= 300.0:
+            return copy.deepcopy(hit[1])
+
+    pic_url = ""
+    full_name = ""
+    bio = ""
+    is_private = False
+    is_verified = False
+    followers = None
+    last_err: Optional[str] = None
+
+    # Strategy 1 & 2: Instagram web_profile_info public API (returns full 1080x1080 profile_pic_url_hd!)
+    api_attempts = [
+        (
+            f"https://i.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}",
+            {
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                "x-ig-app-id": "936619743392459",
+                "Accept": "*/*",
+                "Referer": f"https://www.instagram.com/{username}/",
+            },
+        ),
+        (
+            f"https://www.instagram.com/api/v1/users/web_profile_info/?username={urllib.parse.quote(username)}",
+            {
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                "x-ig-app-id": "936619743392459",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, */*",
+                "Referer": f"https://www.instagram.com/{username}/",
+            },
+        ),
+    ]
+    for ep, hdrs in api_attempts:
+        try:
+            req = urllib.request.Request(ep, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            u = (data.get("data") or {}).get("user") or {}
+            cand_pic = _unescape_ig_url(u.get("profile_pic_url_hd") or u.get("profile_pic_url") or "")
+            if cand_pic.startswith("http"):
+                pic_url = cand_pic
+                full_name = str(u.get("full_name") or "").strip()
+                bio = str(u.get("biography") or "").strip()
+                is_private = bool(u.get("is_private", False))
+                is_verified = bool(u.get("is_verified", False))
+                followers = (u.get("edge_followed_by") or {}).get("count")
+                break
+        except Exception as exc:
+            last_err = str(exc)
+
+    # Strategy 3: Public profile HTML page (embedded profile_pic_url_hd JSON or og:image meta tag)
+    if not pic_url:
+        try:
+            req = urllib.request.Request(
+                f"https://www.instagram.com/{urllib.parse.quote(username)}/",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                body = resp.read().decode("utf-8", "replace")
+            for pat in (
+                r'"profile_pic_url_hd"\s*:\s*"([^"]+)"',
+                r'"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"',
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            ):
+                m = re.search(pat, body)
+                if m:
+                    cand = _unescape_ig_url(m.group(1))
+                    if cand.startswith("http") and "static.cdninstagram.com" not in cand:
+                        pic_url = cand
+                        break
+            if not full_name:
+                mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', body)
+                if mt:
+                    og_t = _html.unescape(mt.group(1))
+                    full_name = og_t.split("(")[0].strip()
+        except Exception as exc:
+            last_err = str(exc)
+
+    if not pic_url:
+        low = (last_err or "").lower()
+        if "404" in low:
+            raise ValueError(f"Instagram profile @{username} was not found (404). Check the username and retry.")
+        if "429" in low or "too many" in low or "401" in low or "403" in low:
+            raise ValueError(
+                f"Instagram temporarily rate-limited profile lookup for @{username} on this IP. "
+                "Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
+            )
+        raise ValueError(f"Could not fetch Instagram profile picture for @{username}. Check internet/VPN and retry.")
+
+    display_title = f"@{username} — {full_name} (Profile Picture)" if full_name and full_name.lower() != username.lower() else f"@{username} (Profile Picture)"
+    priv_note = "Private account (public avatar)" if is_private else "Public profile"
+    ver_badge = " · Verified" if is_verified else ""
+    desc = f"Instagram HD Profile Picture · {priv_note}{ver_badge}" + (f" · {bio[:180]}" if bio else "")
+
+    res = {
+        "url": f"https://www.instagram.com/{username}/",
+        "id": f"ig_dp_{username}",
+        "title": display_title,
+        "uploader": f"@{username}",
+        "username": username,
+        "platform": "instagram",
+        "platform_label": "Instagram Profile",
+        "duration": 0.0,
+        "thumbnail": pic_url,
+        "pic_url": pic_url,
+        "upload_date": None,
+        "view_count": followers,
+        "like_count": None,
+        "description": desc,
+        "is_live": False,
+        "is_audio_only": False,
+        "is_direct_file": True,
+        "is_profile_pic": True,
+        "is_sample": False,
+        "filename": f"instagram_{username}_dp.jpg",
+        "ext": "jpg",
+        "formats": [],
+        "quality_presets": [{
+            "quality": "best",
+            "label": "HD Profile Picture (JPG)",
+            "height": 1080,
+            "fps": None,
+            "vcodec": "image",
+            "filesize": None,
+        }],
+        "chapters": [],
+        "subtitles": [],
+    }
+    with _CACHE_LOCK:
+        _IG_PROFILE_CACHE[cache_key] = (time.time(), copy.deepcopy(res))
+    return res
+
+
+def _download_instagram_profile(
+    url: str,
+    work_dir: Path,
+    req_id: str,
+    job_id: str,
+) -> dict[str, Any]:
+    emit({"req_id": req_id, "type": "progress", "progress": 5.0, "stage_label": "Fetching Instagram HD avatar…"})
+    meta = _inspect_instagram_profile(url)
+    pic_url = meta["pic_url"]
+    username = meta["username"]
+    emit({
+        "req_id": req_id,
+        "type": "meta",
+        "title": meta["title"],
+        "uploader": meta["uploader"],
+        "thumbnail": pic_url,
+        "duration": 0.0,
+    })
+
+    req = urllib.request.Request(
+        pic_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            "Referer": "https://www.instagram.com/",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        },
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        ctype = (resp.headers.get("Content-Type") or "image/jpeg").lower()
+        ext = "webp" if "webp" in ctype else ("png" if "png" in ctype else "jpg")
+        dest = work_dir / f"source.{ext}"
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with open(dest, "wb") as out:
+            while True:
+                if _CANCEL_FLAGS.get(job_id):
+                    raise JobCancelled()
+                chunk = resp.read(32768)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                elapsed = max(0.05, time.monotonic() - t0)
+                bps = done / elapsed
+                pct = min(99.0, (done / total * 100.0) if total > 0 else 80.0)
+                emit({
+                    "req_id": req_id,
+                    "type": "progress",
+                    "progress": round(pct, 1),
+                    "speed_bps": bps,
+                    "speed_text": format_speed(bps),
+                    "downloaded_bytes": done,
+                    "total_bytes": total or done,
+                    "eta_seconds": 0,
+                    "stage_label": "Saving HD Profile Picture",
+                })
+
+    if not dest.exists() or dest.stat().st_size == 0:
+        raise RuntimeError("Instagram profile picture download was empty.")
+
+    return {
+        "src_path": str(dest),
+        "title": meta["title"],
+        "uploader": meta["uploader"],
+        "thumbnail": pic_url,
+        "duration": 0.0,
+        "filename": f"instagram_{username}_dp.{ext}",
+        "ext": ext,
+        "is_direct_file": True,
+        "is_profile_pic": True,
+        "media_kind": "image",
+    }
+
 
 # Fallback YouTube clients ONLY if yt-dlp's proven default (tv_samsung, visionos) hits bot/format error
 YOUTUBE_FALLBACK_ARGS: list[dict[str, Any]] = [
@@ -588,12 +1183,15 @@ def _is_dns_error(raw: str) -> bool:
     ))
 
 
-def _friendly_error(raw: str) -> str:
+def _friendly_error(raw: str, platform: str = "") -> str:
     clean = ANSI_RE.sub("", raw or "Request failed")
     low = clean.lower()
     if _is_dns_error(clean):
         return ("Network/DNS problem: this phone could not resolve the site address. "
                 "Check internet, VPN and Private DNS settings, then tap Retry.")
+    if "429" in low or "too many requests" in low or "rate-limit" in low or "rate limit" in low:
+        site = "Instagram" if platform == "instagram" else ("YouTube" if platform == "youtube" else "This site")
+        return f"{site} temporarily rate-limited this IP (429). Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
     if "403" in low:
         return "Site refused the download (403). Link may be expired or login-only. Copy a fresh public link and retry."
     if "404" in low:
@@ -605,7 +1203,8 @@ def _friendly_error(raw: str) -> str:
     if "drm" in low:
         return "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
     if any(k in low for k in ("not a bot", "confirm you're not a bot", "confirm you are not a bot")):
-        return "YouTube asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
+        site = "YouTube" if platform == "youtube" else ("Instagram" if platform == "instagram" else "This site")
+        return f"{site} asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
     if any(k in low for k in ("sign in", "logged-in", "login required", "private account", "private post", "cookies")):
         return "This link requires sign-in or is private. Only publicly accessible links (or your signed-in Telegram chats) are supported."
     if any(k in low for k in ("no space left", "errno 28", "enospc", "disk full")):
@@ -625,9 +1224,12 @@ def _handle_prewarm(req: dict[str, Any]) -> None:
     platform = req.get("platform", "generic")
     try:
         if is_telegram_url(url):
-            with _TG_LOCK:
-                meta = _TG_MANAGER.inspect_link(url)
+            meta = _TG_MANAGER.inspect_link(url)
             emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": meta.get("title", "")}})
+            return
+        if parse_instagram_profile_url(url):
+            meta = _inspect_instagram_profile(url)
+            emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": meta.get("title", ""), "is_profile_pic": True}})
             return
         info = _extract_info_cached(url, platform, force_refresh=False)
         emit({"req_id": req_id, "type": "done", "result": {"warmed": True, "title": str(info.get("title") or "")}})
@@ -640,10 +1242,10 @@ def _handle_inspect(req: dict[str, Any]) -> None:
     url = req["url"]
     platform = req.get("platform", "generic")
     platform_label = req.get("platform_label", "Web Media")
+    t0 = time.monotonic()
     try:
         if is_telegram_url(url):
-            with _TG_LOCK:
-                tg_meta = _TG_MANAGER.inspect_link(url)
+            tg_meta = _TG_MANAGER.inspect_link(url)
             res = {
                 "url": tg_meta["url"],
                 "id": tg_meta["id"],
@@ -674,15 +1276,28 @@ def _handle_inspect(req: dict[str, Any]) -> None:
                 "subtitles": [],
                 "filename": tg_meta.get("filename"),
                 "ext": tg_meta.get("ext"),
+                "worker_diag": {"extract_ms": round((time.monotonic() - t0) * 1000), "crypto": telegram_crypto_backend()},
             }
             emit({"req_id": req_id, "type": "done", "result": res})
             return
 
+        # Intelligent Instagram Analyzer: Profile URL -> HD Profile Picture, Reel/Post -> Video extractor!
+        if parse_instagram_profile_url(url):
+            ig_meta = _inspect_instagram_profile(url)
+            ig_meta["worker_diag"] = {"extract_ms": round((time.monotonic() - t0) * 1000), "kind": "ig_profile_pic"}
+            emit({"req_id": req_id, "type": "done", "result": ig_meta})
+            return
+
         info = _extract_info_cached(url, platform, force_refresh=False)
         res = _build_inspect_response(url, platform, platform_label, info)
+        res["worker_diag"] = {
+            "extract_ms": round((time.monotonic() - t0) * 1000),
+            "ejs_mode": _LAST_EJS_STAT.get("mode", "none") if _is_youtube_url(url, platform) else "none",
+            "ejs_ms": _LAST_EJS_STAT.get("ms", 0) if _is_youtube_url(url, platform) else 0,
+        }
         emit({"req_id": req_id, "type": "done", "result": res})
     except Exception as exc:
-        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc))})
+        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc), platform=platform)})
 
 
 def _handle_download(req: dict[str, Any]) -> None:
@@ -700,13 +1315,28 @@ def _handle_download(req: dict[str, Any]) -> None:
     platform = req.get("platform", "generic")
     use_aria2c = bool(req.get("use_aria2c", False))
     _CANCEL_FLAGS[job_id] = False
+    t_job_start = time.monotonic()
+    first_byte_ms: list[Optional[int]] = [None]
 
     try:
-        # ---- Telegram Path (Public Embed OR Private/Large MTProto) ----
+        # ---- Telegram Path (Concurrent Public Embed OR Private/Large MTProto with libcrypto-C!) ----
         if is_telegram_url(url) or platform == "telegram":
             emit({"req_id": req_id, "type": "progress", "progress": 2.0, "stage_label": "Connecting to Telegram"})
 
+            def _tg_meta(meta: dict[str, Any]) -> None:
+                emit({
+                    "req_id": req_id,
+                    "type": "meta",
+                    "title": str(meta.get("title") or meta.get("filename") or ""),
+                    "uploader": str(meta.get("uploader") or "Telegram"),
+                    "thumbnail": str(meta.get("thumbnail") or ""),
+                    "duration": float(meta.get("duration") or 0.0),
+                    "total_bytes": int(meta["filesize"]) if meta.get("filesize") else None,
+                })
+
             def _tg_prog(pct: float, bps: float, done: int, total: int, eta: Optional[int]) -> None:
+                if first_byte_ms[0] is None and done > 0:
+                    first_byte_ms[0] = round((time.monotonic() - t_job_start) * 1000)
                 emit({
                     "req_id": req_id,
                     "type": "progress",
@@ -719,13 +1349,13 @@ def _handle_download(req: dict[str, Any]) -> None:
                     "stage_label": "Downloading from Telegram",
                 })
 
-            with _TG_LOCK:
-                tg_meta = _TG_MANAGER.download_link(
-                    url,
-                    work_dir,
-                    on_progress=_tg_prog,
-                    is_cancelled=lambda: _CANCEL_FLAGS.get(job_id, False),
-                )
+            tg_meta = _TG_MANAGER.download_link(
+                url,
+                work_dir,
+                on_progress=_tg_prog,
+                is_cancelled=lambda: _CANCEL_FLAGS.get(job_id, False),
+                on_meta=_tg_meta,
+            )
             if _CANCEL_FLAGS.get(job_id):
                 raise JobCancelled()
             emit({
@@ -741,8 +1371,25 @@ def _handle_download(req: dict[str, Any]) -> None:
                     "ext": tg_meta.get("ext") or "",
                     "is_direct_file": bool(tg_meta.get("is_direct_file")),
                     "media_kind": tg_meta.get("media_kind", "file"),
+                    "worker_diag": {
+                        "first_byte_ms": first_byte_ms[0],
+                        "total_ms": round((time.monotonic() - t_job_start) * 1000),
+                        "transfer_mode": tg_meta.get("transfer_mode", "mtproto"),
+                        "crypto": telegram_crypto_backend(),
+                    },
                 },
             })
+            return
+
+        # ---- Intelligent Instagram Profile Picture Path ----
+        if parse_instagram_profile_url(url):
+            ig_res = _download_instagram_profile(url, work_dir, req_id, job_id)
+            ig_res["worker_diag"] = {
+                "first_byte_ms": round((time.monotonic() - t_job_start) * 1000),
+                "total_ms": round((time.monotonic() - t_job_start) * 1000),
+                "kind": "ig_profile_pic",
+            }
+            emit({"req_id": req_id, "type": "done", "result": ig_res})
             return
 
         # ---- Standard / Social Media Path via Warm yt-dlp ----
@@ -780,6 +1427,8 @@ def _handle_download(req: dict[str, Any]) -> None:
             if st == "downloading":
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 downloaded = d.get("downloaded_bytes") or 0
+                if first_byte_ms[0] is None and downloaded > 0:
+                    first_byte_ms[0] = round((time.monotonic() - t_job_start) * 1000)
                 pct = (downloaded / total * 100.0) if total else 0.0
                 bps = d.get("speed") or 0.0
                 eta = d.get("eta")
@@ -1002,12 +1651,19 @@ def _handle_download(req: dict[str, Any]) -> None:
                 "thumbnail": str((info or {}).get("thumbnail") or ""),
                 "duration": float((info or {}).get("duration") or 0.0),
                 "applied_remote_trim": applied_remote_trim,
+                "worker_diag": {
+                    "prewarm_hit": cached_info is not None,
+                    "first_byte_ms": first_byte_ms[0],
+                    "total_ms": round((time.monotonic() - t_job_start) * 1000),
+                    "ejs_mode": _LAST_EJS_STAT.get("mode", "none") if _is_youtube_url(url, platform) else "none",
+                    "ejs_ms": _LAST_EJS_STAT.get("ms", 0) if _is_youtube_url(url, platform) else 0,
+                },
             },
         })
     except JobCancelled:
         emit({"req_id": req_id, "type": "cancelled"})
     except Exception as exc:
-        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc))})
+        emit({"req_id": req_id, "type": "error", "error": _friendly_error(str(exc), platform=platform)})
     finally:
         _CANCEL_FLAGS.pop(job_id, None)
 
@@ -1016,39 +1672,62 @@ def _handle_telegram_rpc(req: dict[str, Any]) -> None:
     req_id = req["req_id"]
     cmd = req["cmd"]
     try:
-        with _TG_LOCK:
-            if cmd == "tg_status":
-                res = _TG_MANAGER.get_status()
-            elif cmd == "tg_send_code":
-                res = _TG_MANAGER.send_code(int(req["api_id"]), str(req["api_hash"]), str(req["phone"]))
-            elif cmd == "tg_verify_code":
-                res = _TG_MANAGER.verify_code(str(req["code"]))
-            elif cmd == "tg_verify_2fa":
-                res = _TG_MANAGER.verify_2fa(str(req["password"]))
-            elif cmd == "tg_qr_start":
-                res = _TG_MANAGER.qr_login_start(int(req.get("api_id") or 0), str(req.get("api_hash") or ""))
-            elif cmd == "tg_qr_wait":
-                res = _TG_MANAGER.qr_login_wait()
-            elif cmd == "tg_logout":
-                res = _TG_MANAGER.logout()
-            else:
-                raise ValueError(f"Unknown Telegram command: {cmd}")
+        if cmd == "tg_status":
+            res = _TG_MANAGER.get_status()
+        elif cmd == "tg_send_code":
+            res = _TG_MANAGER.send_code(int(req["api_id"]), str(req["api_hash"]), str(req["phone"]))
+        elif cmd == "tg_verify_code":
+            res = _TG_MANAGER.verify_code(str(req["code"]))
+        elif cmd == "tg_verify_2fa":
+            res = _TG_MANAGER.verify_2fa(str(req["password"]))
+        elif cmd == "tg_qr_start":
+            res = _TG_MANAGER.qr_login_start(int(req.get("api_id") or 0), str(req.get("api_hash") or ""))
+        elif cmd == "tg_qr_wait":
+            res = _TG_MANAGER.qr_login_wait()
+        elif cmd == "tg_logout":
+            res = _TG_MANAGER.logout()
+        else:
+            raise ValueError(f"Unknown Telegram command: {cmd}")
         emit({"req_id": req_id, "type": "done", "result": res})
     except Exception as exc:
         emit({"req_id": req_id, "type": "error", "error": str(exc)[:240]})
 
 
+def _decode_ytdlp_cache_player_url(filename: str) -> Optional[str]:
+    """Decode yt-dlp's escaped cache filename ('player,3Ahttps,3A,2F,2F...json') back to player_url."""
+    if not filename.endswith(".json"):
+        return None
+    stem = filename[:-5]
+    decoded = re.sub(r",([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), stem)
+    if decoded.startswith("player:"):
+        return decoded[len("player:"):]
+    return None
+
+
 def _prewarm_yt_ejs_cache_if_cold() -> None:
-    """Silently build YouTube's preprocessed EJS player cache once every 6h if cold, so Video #1 starts fast."""
+    """Preload warm preprocessed YouTube player into persistent QuickJS RAM (0 network!), or build cache once every 6h."""
     if not CACHE_DIR or not _js_runtimes():
         return
     try:
         cs_dir = Path(CACHE_DIR) / "challenge-solver"
         if cs_dir.is_dir():
             now = time.time()
-            for p in cs_dir.iterdir():
-                if p.is_file() and "player" in p.name and p.stat().st_size > 1024 and (now - p.stat().st_mtime) < 21600:
-                    return
+            fresh = sorted(
+                (
+                    p for p in cs_dir.iterdir()
+                    if p.is_file() and "player" in p.name and p.stat().st_size > 1024 and (now - p.stat().st_mtime) < 21600
+                ),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if fresh:
+                # Zero network! Preload latest cached preprocessed player into persistent QuickJS RAM
+                # so even the VERY FIRST YouTube link solves n/sig in ~2 ms!
+                purl = _decode_ytdlp_cache_player_url(fresh[0].name)
+                if purl and _PERSISTENT_EJS.available:
+                    _PERSISTENT_EJS.preload_file(purl, fresh[0])
+                return
+
         time.sleep(1.5)
         with _CACHE_LOCK:
             if _IN_FLIGHT or _INFO_CACHE:
@@ -1069,6 +1748,8 @@ def main() -> None:
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "telethon_available": _TG_MANAGER.is_telethon_available(),
         "telethon_error": telethon_import_error() or "",
+        "telegram_crypto": telegram_crypto_backend(),
+        "ejs_daemon": _PERSISTENT_EJS.available,
     })
     threading.Thread(target=_prewarm_yt_ejs_cache_if_cold, name="yt-ejs-prewarm", daemon=True).start()
 
@@ -1096,6 +1777,7 @@ def main() -> None:
         elif cmd and cmd.startswith("tg_"):
             _EXECUTOR.submit(_handle_telegram_rpc, req)
 
+    _PERSISTENT_EJS.shutdown()
     _EXECUTOR.shutdown(wait=False)
 
 

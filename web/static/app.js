@@ -273,6 +273,14 @@
     cancelAppUpdateBtn: $("cancelAppUpdateBtn"),
     appUpdateFallbackLink: $("appUpdateFallbackLink"),
     settingsSoundToggle: $("settingsSoundToggle"),
+    diagErrorBadge: $("diagErrorBadge"),
+    diagPills: $("diagPills"),
+    diagIssuesBox: $("diagIssuesBox"),
+    diagCopyBtn: $("diagCopyBtn"),
+    diagShareBtn: $("diagShareBtn"),
+    diagRefreshBtn: $("diagRefreshBtn"),
+    diagClearBtn: $("diagClearBtn"),
+    diagLogPreview: $("diagLogPreview"),
 
     // Drag overlay + Toast + Footer
     dropOverlay: $("dropOverlay"),
@@ -284,6 +292,27 @@
   // Platform Fingerprinting & SVG Icons
   // --------------------------------------------------------------------------
   const DIRECT_FILE_EXT_RE = /\.(apk|zip|rar|7z|tar|gz|bz2|xz|pdf|doc|docx|xls|xlsx|ppt|pptx|iso|dmg|exe|msi|deb|rpm|bin|img|epub|csv|json|xml|txt|mp4|mkv|webm|mov|avi|mp3|m4a|flac|wav|ogg|opus|jpg|jpeg|png|webp|gif|svg)(\?.*)?$/i;
+  const IG_RESERVED_SEGS = new Set([
+    "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct",
+    "share", "about", "legal", "developer", "developers", "api", "graphql",
+    "static", "challenge", "session", "emails", "audio", "locations", "popular",
+    "directory", "nametag", "lite", "web", "oauth", "ar", "s", "tags", "channel",
+  ]);
+
+  function parseInstagramProfileUsername(url) {
+    try {
+      const u = new URL((url || "").trim());
+      const host = u.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+      if (host !== "instagram.com" && host !== "instagr.am") return null;
+      const segs = u.pathname.split("/").filter(Boolean);
+      if (segs.length !== 1) return null;
+      const cand = segs[0].replace(/^@/, "");
+      if (!IG_RESERVED_SEGS.has(cand.toLowerCase()) && /^[A-Za-z0-9._]{1,30}$/.test(cand)) {
+        return cand;
+      }
+    } catch {}
+    return null;
+  }
 
   const PLATFORM_RULES = [
     { key: "sample", label: "Studio", match: (u) => u.startsWith("sample://") },
@@ -317,11 +346,13 @@
 
   function detectClientPlatform(url) {
     const cleaned = (url || "").trim();
-    if (!cleaned) return { key: "generic", label: "Link" };
+    if (!cleaned) return { key: "generic", label: "Link", isIgProfile: false };
+    const igUser = parseInstagramProfileUsername(cleaned);
+    if (igUser) return { key: "instagram", label: "IG Profile Pic", isIgProfile: true, igUser };
     for (const r of PLATFORM_RULES) {
-      if (r.match(cleaned)) return { key: r.key, label: r.label };
+      if (r.match(cleaned)) return { key: r.key, label: r.label, isIgProfile: false };
     }
-    return { key: "generic", label: "Web" };
+    return { key: "generic", label: "Web", isIgProfile: false };
   }
 
   function schedulePrewarm(url, immediate = false) {
@@ -355,6 +386,14 @@
     dom.platformIcon.innerHTML = PLATFORM_ICONS[info.key] || PLATFORM_ICONS.generic;
     dom.platformLabel.textContent = info.label;
     dom.clearUrlBtn.classList.toggle("hidden", !cleaned);
+    if (dom.quickSaveLabel) {
+      if (info.isIgProfile) {
+        dom.quickSaveLabel.textContent = `Save @${info.igUser} HD Pic`;
+      } else {
+        const cur = QUICK_PRESETS[state.quickPreset] || QUICK_PRESETS.mp4_720;
+        dom.quickSaveLabel.textContent = cur.label;
+      }
+    }
     if (dom.telegramHintRow) {
       const isTg = info.key === "telegram";
       dom.telegramHintRow.classList.toggle("hidden", !isTg);
@@ -558,6 +597,9 @@
 
   function deriveInitialTitle(url, plat) {
     try {
+      if (plat.isIgProfile && plat.igUser) {
+        return `@${plat.igUser} (Profile Picture)`;
+      }
       if (plat.key === "file") {
         const path = new URL(url).pathname;
         const seg = decodeURIComponent(path.split("/").pop() || "").trim();
@@ -591,13 +633,14 @@
     const preset = QUICK_PRESETS[state.quickPreset] || QUICK_PRESETS.mp4_720;
     const plat = detectClientPlatform(url);
     const isDirectFile = plat.key === "file";
+    const isIgProfile = Boolean(plat.isIgProfile);
     dom.quickSaveBtn.disabled = true;
     try {
       const body = {
         url,
         mode: isDirectFile ? "file" : preset.mode,
-        quality: preset.quality,
-        container: isDirectFile ? "bin" : preset.container,
+        quality: isIgProfile ? "best" : preset.quality,
+        container: isDirectFile ? "bin" : (isIgProfile ? "jpg" : preset.container),
         audio_bitrate: preset.audio_bitrate || "192",
         embed_metadata: true,
         embed_thumbnail: true,
@@ -612,7 +655,12 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Quick Save failed.");
       upsertJob(data);
-      toast(isDirectFile ? "16× File download started" : `Turbo download started (${preset.container.toUpperCase()})`, "ok");
+      toast(
+        isIgProfile
+          ? `Fetching @${plat.igUser} HD profile picture…`
+          : (isDirectFile ? "16× File download started" : `Turbo download started (${preset.container.toUpperCase()})`),
+        "ok"
+      );
       dom.urlInput.value = "";
       updatePlatformChip("");
       dom.liveDock.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1999,6 +2047,7 @@
     dom.settingsModal.classList.remove("hidden");
     loadTelegramStatus();
     loadAppUpdateConfig();
+    loadDiagnostics();
   }
 
   function closeSettingsModal() {
@@ -2328,7 +2377,7 @@
         }
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.4"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.5"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2439,6 +2488,110 @@
   }
 
   // --------------------------------------------------------------------------
+  // Diagnostics & Performance Support Log
+  // --------------------------------------------------------------------------
+  let lastDiagReportText = "";
+
+  async function loadDiagnostics() {
+    if (!dom.diagLogPreview) return;
+    try {
+      const [sumRes, repRes] = await Promise.all([
+        fetch("/api/diagnostics"),
+        fetch("/api/diagnostics/report"),
+      ]);
+      const summary = sumRes.ok ? await sumRes.json() : null;
+      const report = repRes.ok ? await repRes.text() : "Diagnostics endpoint unavailable.";
+      lastDiagReportText = report;
+      dom.diagLogPreview.textContent = report;
+
+      if (summary) {
+        const errs = Number(summary.failure_count || 0);
+        if (dom.diagErrorBadge) {
+          dom.diagErrorBadge.textContent = errs === 1 ? "1 Error" : `${errs} Errors`;
+          dom.diagErrorBadge.classList.toggle("tag-ok", errs === 0);
+        }
+        if (dom.diagPills) {
+          const pills = [];
+          const tgCrypto = summary.telegram_crypto || "unknown";
+          pills.push(`<span class="diag-pill ${tgCrypto === "libcrypto-C" ? "ok" : "warn"}">TG Crypto: ${escapeHtml(tgCrypto)}</span>`);
+          pills.push(`<span class="diag-pill ${summary.ejs_daemon ? "ok" : ""}">YT Warm Solver: ${summary.ejs_daemon ? "ON" : "OFF"}</span>`);
+          const ps = summary.platform_stats || {};
+          Object.keys(ps).forEach((plat) => {
+            const st = ps[plat];
+            if (st && st.avg_start_ms > 0) {
+              const sec = (st.avg_start_ms / 1000).toFixed(1);
+              pills.push(`<span class="diag-pill">${escapeHtml(plat)}: ${sec}s avg (${st.samples})</span>`);
+            }
+          });
+          dom.diagPills.innerHTML = pills.join("");
+        }
+        if (dom.diagIssuesBox) {
+          const issues = Array.isArray(summary.detected_issues) ? summary.detected_issues : [];
+          if (issues.length > 0) {
+            dom.diagIssuesBox.innerHTML = issues.map((x) => `<div>• ${escapeHtml(x)}</div>`).join("");
+            dom.diagIssuesBox.classList.remove("hidden");
+          } else {
+            dom.diagIssuesBox.classList.add("hidden");
+          }
+        }
+      }
+    } catch (err) {
+      dom.diagLogPreview.textContent = `Could not load diagnostics: ${err.message || "unknown error"}`;
+    }
+  }
+
+  async function copyDiagnosticsReport() {
+    if (!lastDiagReportText) await loadDiagnostics();
+    const text = lastDiagReportText || dom.diagLogPreview?.textContent || "";
+    if (!text) return;
+    try {
+      if (window.ClipDockNative && window.ClipDockNative.copyText) {
+        if (window.ClipDockNative.copyText("ClipDock Diagnostics", text)) {
+          toast("Diagnostics report copied — paste it into chat anytime!", "ok");
+          return;
+        }
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        toast("Diagnostics report copied!", "ok");
+        return;
+      }
+    } catch {}
+    toast("Select & copy the log box above.", "info");
+  }
+
+  async function shareDiagnosticsReport() {
+    try {
+      const res = await fetch("/api/diagnostics/export", { method: "POST" });
+      const data = await res.json();
+      const text = data.report || lastDiagReportText || "";
+      if (data.exported_to_downloads) {
+        toast(`Saved ${data.saved_path}`, "ok");
+      }
+      if (window.ClipDockNative && window.ClipDockNative.shareText && text) {
+        window.ClipDockNative.shareText("ClipDock Diagnostics Report", text);
+      } else if (text) {
+        const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = data.filename || "ClipDock_Diagnostics.txt";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+      }
+    } catch (err) {
+      toast(err.message || "Could not export diagnostics.", "err");
+    }
+  }
+
+  async function clearDiagnosticsLog() {
+    try {
+      await fetch("/api/diagnostics/clear", { method: "POST" });
+      toast("Diagnostics log cleared.", "ok");
+      await loadDiagnostics();
+    } catch {}
+  }
+
+  // --------------------------------------------------------------------------
   // Event Bindings & Drag-and-Drop URL Catcher
   // --------------------------------------------------------------------------
   function bindEvents() {
@@ -2514,6 +2667,10 @@
       updateAbort?.abort();
     });
     if (dom.updateYtDlpBtn) dom.updateYtDlpBtn.addEventListener("click", updateYtDlpEngine);
+    if (dom.diagCopyBtn) dom.diagCopyBtn.addEventListener("click", copyDiagnosticsReport);
+    if (dom.diagShareBtn) dom.diagShareBtn.addEventListener("click", shareDiagnosticsReport);
+    if (dom.diagRefreshBtn) dom.diagRefreshBtn.addEventListener("click", loadDiagnostics);
+    if (dom.diagClearBtn) dom.diagClearBtn.addEventListener("click", clearDiagnosticsLog);
 
     // 4-mode capture switcher: Social / Telegram / Files / Batch
     dom.btnSingleMode.addEventListener("click", () => switchInputMode("single"));

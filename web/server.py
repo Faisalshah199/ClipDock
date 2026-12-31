@@ -35,7 +35,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="ClipDock Media Studio", version="3.2.4", lifespan=lifespan)
+app = FastAPI(title="ClipDock Media Studio", version="3.2.5", lifespan=lifespan)
 
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,10 +65,10 @@ async def favicon() -> Response:
 
 def _find_local_apk() -> Path:
     candidates = [
-        BASE_DIR.parent / "android" / "ClipDock_v3.2.4.apk",
-        BASE_DIR.parent / "clipdock-android" / "ClipDock_v3.2.4.apk",
-        BASE_DIR.parent / "android" / "ClipDock-v3.2.4.apk",
-        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.4.apk",
+        BASE_DIR.parent / "android" / "ClipDock_v3.2.5.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock_v3.2.5.apk",
+        BASE_DIR.parent / "android" / "ClipDock-v3.2.5.apk",
+        BASE_DIR.parent / "clipdock-android" / "ClipDock-v3.2.5.apk",
     ]
     for p in candidates:
         if p.exists():
@@ -81,8 +81,8 @@ async def health() -> dict[str, Any]:
     apk_path = _find_local_apk()
     return {
         "status": "ok",
-        "app_version": "3.2.4",
-        "version_code": 10,
+        "app_version": "3.2.5",
+        "version_code": 11,
         "yt_dlp_version": yt_dlp.version.__version__,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "aria2c_available": shutil.which("aria2c") is not None,
@@ -96,6 +96,50 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/diagnostics")
+async def diagnostics_summary() -> dict[str, Any]:
+    from telegram_client import telegram_crypto_backend
+
+    return {
+        "app_version": "3.2.5",
+        "version_code": 11,
+        "yt_dlp_version": yt_dlp.version.__version__,
+        "warm_worker_ready": True,
+        "ejs_daemon": True,
+        "telegram_crypto": telegram_crypto_backend(),
+        "telethon_available": engine.telegram.is_telethon_available(),
+        "total_events": 0,
+        "failure_count": 0,
+        "platform_stats": {},
+        "detected_issues": [],
+        "events": [],
+    }
+
+
+@app.get("/api/diagnostics/report")
+async def diagnostics_report() -> Response:
+    from telegram_client import telegram_crypto_backend
+
+    txt = (
+        "=== CLIPDOCK DIAGNOSTICS REPORT ===\n"
+        f"App: v3.2.5 (Web Studio) | yt-dlp {yt_dlp.version.__version__} | TG Crypto: {telegram_crypto_backend()}\n"
+        "Detailed per-transfer mobile timings are captured automatically in the Android APK.\n"
+        "=== END REPORT ===\n"
+    )
+    return Response(content=txt, media_type="text/plain; charset=utf-8")
+
+
+@app.post("/api/diagnostics/export")
+async def diagnostics_export() -> dict[str, Any]:
+    rep = (await diagnostics_report()).body.decode("utf-8")
+    return {"filename": "ClipDock_Diagnostics.txt", "exported_to_downloads": False, "report": rep}
+
+
+@app.post("/api/diagnostics/clear")
+async def diagnostics_clear() -> dict[str, Any]:
+    return {"cleared": True}
+
+
 @app.get("/api/download-apk")
 async def download_apk() -> FileResponse:
     apk_path = _find_local_apk()
@@ -103,7 +147,7 @@ async def download_apk() -> FileResponse:
         raise HTTPException(status_code=404, detail="Android APK not built yet.")
     return FileResponse(
         path=str(apk_path),
-        filename="ClipDock_v3.2.4.apk",
+        filename="ClipDock_v3.2.5.apk",
         media_type="application/vnd.android.package-archive",
     )
 
@@ -198,15 +242,15 @@ async def telegram_logout() -> dict[str, Any]:
 
 @app.get("/api/app-update/config")
 async def app_update_config() -> dict[str, Any]:
-    return {"current_version": "3.2.4", "version_code": 10, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
+    return {"current_version": "3.2.5", "version_code": 11, "github_repo": "Faisalshah199/ClipDock", "can_install_apks": False}
 
 
 @app.get("/api/app-update/check")
 async def app_update_check() -> dict[str, Any]:
     return {
         "status": "up_to_date",
-        "current_version": "3.2.4",
-        "latest_version": "3.2.4",
+        "current_version": "3.2.5",
+        "latest_version": "3.2.5",
         "github_repo": "Faisalshah199/ClipDock",
         "update_available": False,
         "message": "In-app APK updates run directly inside the Android app.",

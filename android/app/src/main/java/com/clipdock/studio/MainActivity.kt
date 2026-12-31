@@ -282,6 +282,33 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun copyText(label: String, text: String): Boolean {
+            return try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+                cm.setPrimaryClip(android.content.ClipData.newPlainText(label.ifBlank { "ClipDock" }, text))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun shareText(title: String, text: String) {
+            runOnUiThread {
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title.ifBlank { "ClipDock Diagnostics Report" })
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    startActivity(Intent.createChooser(shareIntent, title.ifBlank { "Share Diagnostics Report" }))
+                } catch (e: Exception) {
+                    Toast.makeText(this@MainActivity, "Could not share report: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun toast(message: String) {
             runOnUiThread {
                 Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()

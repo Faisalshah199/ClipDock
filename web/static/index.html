@@ -769,7 +769,7 @@
     <div class="player-dialog settings-dialog">
       <div class="player-header">
         <div class="player-title-wrap">
-          <span class="tag tag-solid mono">v3.2.4</span>
+          <span class="tag tag-solid mono">v3.2.5</span>
           <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
         </div>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
@@ -862,7 +862,7 @@
               <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
               <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
             </div>
-            <span id="appVerLabel" class="tag mono">v3.2.4</span>
+            <span id="appVerLabel" class="tag mono">v3.2.5</span>
           </div>
 
           <div class="settings-form-grid">
@@ -882,6 +882,29 @@
             <button id="cancelAppUpdateBtn" type="button" class="btn btn-secondary btn-sm hidden">Cancel Update</button>
             <a id="appUpdateFallbackLink" class="btn btn-secondary btn-sm hidden" href="https://github.com/Faisalshah199/ClipDock/releases/latest" target="_blank" rel="noopener">Open GitHub Release in Browser</a>
           </div>
+        </section>
+
+        <!-- Diagnostics & Performance Support Log -->
+        <section class="settings-section" aria-labelledby="diagSectionHeading">
+          <div class="settings-section-head">
+            <div>
+              <h4 id="diagSectionHeading" class="settings-heading">Diagnostics &amp; Support Log</h4>
+              <p class="settings-sub">Automatically captures start delays, download speeds, crypto/solver engine status, and failures (secrets &amp; private chats auto-redacted). Copy or share this report anytime for instant troubleshooting.</p>
+            </div>
+            <span id="diagErrorBadge" class="tag mono">0 Errors</span>
+          </div>
+
+          <div id="diagPills" class="diag-pills"></div>
+          <div id="diagIssuesBox" class="diag-issue-box hidden"></div>
+
+          <div class="settings-btn-row" style="margin-bottom: 0.6rem;">
+            <button id="diagCopyBtn" type="button" class="btn btn-primary btn-sm">Copy Report</button>
+            <button id="diagShareBtn" type="button" class="btn btn-secondary btn-sm">Export &amp; Share (.txt)</button>
+            <button id="diagRefreshBtn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+            <button id="diagClearBtn" type="button" class="btn btn-danger-ghost btn-sm">Clear</button>
+          </div>
+
+          <pre id="diagLogPreview" class="diag-log-box mono">Loading diagnostics…</pre>
         </section>
 
         <!-- Preferences -->

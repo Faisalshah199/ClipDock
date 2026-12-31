@@ -97,6 +97,7 @@ class ClipDockEngine(private val context: Context) {
     private val historyFile: File = File(downloadsDir, ".library.json")
 
     val updater = AppUpdater(context.applicationContext)
+    val diagnostics = DiagnosticsLog(context.applicationContext)
     private val warmWorker = WarmPythonWorker(context.applicationContext)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -181,10 +182,22 @@ class ClipDockEngine(private val context: Context) {
                 if (warmed && warmWorker.ytDlpVersion.isNotEmpty()) {
                     ytDlpVersion = warmWorker.ytDlpVersion
                 }
+                diagnostics.record(
+                    category = "system",
+                    event = "worker_boot",
+                    status = if (warmed) "ok" else "error",
+                    durationMs = warmWorker.bootMs,
+                    detail = if (warmed) {
+                        "yt-dlp=$ytDlpVersion tg_crypto=${warmWorker.telegramCrypto} ejs_daemon=${warmWorker.ejsDaemonAvailable} dns=${warmWorker.currentDnsServers().size}"
+                    } else {
+                        warmWorker.lastBootError ?: "Warm worker failed to start"
+                    }
+                )
             }
             Log.i(TAG, "ClipDock native engine ready: yt-dlp=$ytDlpVersion ffmpeg=$ffmpegReady aria2c=$aria2cReady")
         } catch (e: Exception) {
             initError = e.message ?: "Engine initialization failed"
+            diagnostics.record("system", "engine_init", status = "error", detail = initError ?: "init failed")
             Log.e(TAG, "Engine init failed", e)
         }
     }
@@ -227,12 +240,45 @@ class ClipDockEngine(private val context: Context) {
             .put("yt_dlp_version", ytDlpVersion)
     }
 
+    fun diagnosticsSummaryJson(): JSONObject = diagnostics.buildSummaryJson(healthJson())
+
+    fun diagnosticsReportText(): String = diagnostics.buildTextReport(healthJson())
+
+    fun clearDiagnostics() = diagnostics.clear()
+
+    fun exportDiagnosticsReport(): JSONObject {
+        val text = diagnosticsReportText()
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+        val fname = "ClipDock_Diagnostics_$stamp.txt"
+        val localFile = File(context.cacheDir, fname)
+        localFile.writeText(text, Charsets.UTF_8)
+        val exported = try {
+            exportToPublicDownloads(localFile, "txt")
+        } catch (_: Exception) {
+            false
+        }
+        return JSONObject()
+            .put("filename", fname)
+            .put("exported_to_downloads", exported)
+            .put("saved_path", if (exported) "Downloads/ClipDock/$fname" else localFile.absolutePath)
+            .put("report", text)
+    }
+
     // ------------------------------------------------------------------
     // Telegram Account Session RPCs (Local On-Device Telethon MTProto)
     // ------------------------------------------------------------------
     /** Plain-language failure classification. Raw extractor text never reaches the UI. */
-    fun classifyError(raw: String?): Pair<String, String> {
+    fun classifyError(raw: String?, platform: String = ""): Pair<String, String> {
         val low = (raw ?: "").lowercase()
+        val siteName = when (platform.lowercase()) {
+            "youtube" -> "YouTube"
+            "instagram" -> "Instagram"
+            "tiktok" -> "TikTok"
+            "facebook" -> "Facebook"
+            "twitter" -> "X / Twitter"
+            "telegram" -> "Telegram"
+            else -> "This site"
+        }
         return when {
             low.contains("errno 7") || low.contains("no address associated") ||
                 low.contains("name or service not known") || low.contains("temporary failure in name resolution") ->
@@ -240,6 +286,8 @@ class ClipDockEngine(private val context: Context) {
             low.contains("timed out") || low.contains("timeout") || low.contains("connection reset") ||
                 low.contains("errno 103") || low.contains("errno 104") || low.contains("broken pipe") ->
                 "timeout" to "Network connection dropped or timed out. Check internet/VPN, then tap Retry. Partial download is kept for resume."
+            low.contains("429") || low.contains("too many requests") || low.contains("rate-limit") || low.contains("rate limit") ->
+                "rate_limit" to "$siteName temporarily rate-limited this network/IP (429). Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
             low.contains("http error 403") || low.contains("403 forbidden") || low.contains("http 403") ->
                 "forbidden" to "Site refused the download (403). Link may be expired or login-only. Copy a fresh public link and retry."
             low.contains("http error 404") || low.contains("404 not found") || low.contains("http 404") ->
@@ -247,7 +295,7 @@ class ClipDockEngine(private val context: Context) {
             low.contains("drm") ->
                 "drm" to "This media is DRM-protected. ClipDock only downloads publicly accessible, non-DRM media."
             low.contains("not a bot") || low.contains("confirm you") ->
-                "bot_check" to "YouTube asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
+                "bot_check" to "$siteName asked for bot verification on this network/IP. Switch Wi-Fi/Mobile Data or toggle VPN, then tap Retry."
             low.contains("sign in") || low.contains("login") || low.contains("private") || low.contains("cookies") ->
                 "private" to "This link is private or needs sign-in. Only publicly accessible links are supported."
             low.contains("requested format") || low.contains("no video formats") || low.contains("format is not available") ->
@@ -468,8 +516,29 @@ class ClipDockEngine(private val context: Context) {
         return candidate
     }
 
+    private fun isInstagramProfileUrl(url: String): Boolean {
+        return try {
+            val uri = URI(url)
+            val host = (uri.host ?: "").lowercase().removePrefix("www.").removePrefix("m.")
+            if (host != "instagram.com" && host != "instagr.am") return false
+            val segs = (uri.path ?: "").split('/').filter { it.isNotBlank() }
+            if (segs.size != 1) return false
+            val cand = segs[0].removePrefix("@")
+            val reserved = setOf(
+                "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct",
+                "share", "about", "legal", "developer", "developers", "api", "graphql",
+                "static", "challenge", "session", "emails", "audio", "locations", "popular",
+                "directory", "nametag", "lite", "web", "oauth", "ar", "s", "tags", "channel"
+            )
+            cand.lowercase() !in reserved && cand.matches(Regex("^[A-Za-z0-9._]{1,30}$"))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun detectPlatform(url: String): Pair<String, String> {
         if (url.lowercase().startsWith("tg://")) return "telegram" to "Telegram"
+        if (isInstagramProfileUrl(url)) return "instagram" to "Instagram Profile"
         val host = try {
             (URI(url).host ?: "").lowercase().removePrefix("www.").removePrefix("m.")
         } catch (_: Exception) {
@@ -725,6 +794,9 @@ class ClipDockEngine(private val context: Context) {
             .put("ffmpeg_available", ffmpegReady)
             .put("aria2c_available", aria2cReady)
             .put("warm_worker_ready", warmWorker.isReady)
+            .put("worker_boot_ms", warmWorker.bootMs)
+            .put("ejs_daemon", warmWorker.ejsDaemonAvailable)
+            .put("telegram_crypto", warmWorker.telegramCrypto)
             .put("telethon_available", warmWorker.telethonAvailable)
             .put("telethon_error", warmWorker.telethonError ?: JSONObject.NULL)
             .put("dns_servers", JSONArray(warmWorker.currentDnsServers()))
@@ -920,14 +992,24 @@ class ClipDockEngine(private val context: Context) {
                 .put("platform_label", platformLabelDefault)
             try {
                 val result = warmWorker.call("inspect", payload, timeoutSec = 40)
+                val elapsedMs = System.currentTimeMillis() - inspectStarted
                 val dnsMs = try { dnsFuture.get(1, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { -1L }
                 result.put("diagnostics", JSONObject()
-                    .put("inspect_ms", System.currentTimeMillis() - inspectStarted)
+                    .put("inspect_ms", elapsedMs)
                     .put("dns_ms", dnsMs)
                     .put("warm_worker", true))
+                diagnostics.record(
+                    category = "inspect",
+                    event = "inspect",
+                    platform = platform,
+                    status = "ok",
+                    durationMs = elapsedMs,
+                    dnsMs = if (dnsMs >= 0L) dnsMs else null,
+                    extra = result.optJSONObject("worker_diag")
+                )
                 return result
             } catch (e: Exception) {
-                val (kind, plain) = classifyError(e.message)
+                val (kind, plain) = classifyError(e.message, platform)
                 if (kind == "dns") {
                     // Android resolves but Python did not (or vice versa): refresh
                     // resolv.conf via worker restart and retry exactly once.
@@ -935,9 +1017,28 @@ class ClipDockEngine(private val context: Context) {
                     try {
                         return warmWorker.call("inspect", payload, timeoutSec = 40)
                     } catch (e2: Exception) {
-                        throw IllegalArgumentException(classifyError(e2.message).second)
+                        val (k2, p2) = classifyError(e2.message, platform)
+                        diagnostics.record(
+                            category = "inspect",
+                            event = "inspect",
+                            platform = platform,
+                            status = "error",
+                            durationMs = System.currentTimeMillis() - inspectStarted,
+                            detail = p2,
+                            extra = JSONObject().put("error_kind", k2)
+                        )
+                        throw IllegalArgumentException(p2)
                     }
                 }
+                diagnostics.record(
+                    category = "inspect",
+                    event = "inspect",
+                    platform = platform,
+                    status = "error",
+                    durationMs = System.currentTimeMillis() - inspectStarted,
+                    detail = plain,
+                    extra = JSONObject().put("error_kind", kind)
+                )
                 throw IllegalArgumentException(plain)
             }
         }
@@ -1761,6 +1862,7 @@ class ClipDockEngine(private val context: Context) {
                 emitJob(job)
                 updateNotification(jobId, job.optClean("title", "ClipDock"), 0, "Starting stream...")
 
+                val jobStartMs = System.currentTimeMillis()
                 val speedHist = mutableListOf<Double>()
                 var lastEmitMs = 0L
                 var workerResult: JSONObject? = null
@@ -2005,6 +2107,21 @@ class ClipDockEngine(private val context: Context) {
                     library.add(0, libItem)
                     saveLibrary()
                     emitLibrary()
+                    val totalMs = System.currentTimeMillis() - jobStartMs
+                    val wd = workerResult?.optJSONObject("worker_diag")
+                    val ttfb = wd?.optLong("first_byte_ms", -1L)?.takeIf { it >= 0L }
+                    val avgSpd = if (totalMs > 0L) finalFile.length() * 1000.0 / totalMs else null
+                    diagnostics.record(
+                        category = "download",
+                        event = "complete",
+                        platform = platformKey,
+                        status = "ok",
+                        durationMs = totalMs,
+                        firstByteMs = ttfb,
+                        speedBps = avgSpd,
+                        bytes = finalFile.length(),
+                        extra = wd
+                    )
                     return@withPermit
                 }
 
@@ -2133,6 +2250,21 @@ class ClipDockEngine(private val context: Context) {
                 library.add(0, libItem)
                 saveLibrary()
                 emitLibrary()
+                val totalMs = System.currentTimeMillis() - jobStartMs
+                val wd = workerResult?.optJSONObject("worker_diag")
+                val ttfb = wd?.optLong("first_byte_ms", -1L)?.takeIf { it >= 0L }
+                val avgSpd = if (totalMs > 0L) finalFile.length() * 1000.0 / totalMs else null
+                diagnostics.record(
+                    category = "download",
+                    event = "complete",
+                    platform = platformKey,
+                    status = "ok",
+                    durationMs = totalMs,
+                    firstByteMs = ttfb,
+                    speedBps = avgSpd,
+                    bytes = finalFile.length(),
+                    extra = wd
+                )
             } catch (e: Exception) {
                 if (cancelFlags[jobId] == true || e is InterruptedException) {
                     clearNotification(jobId)
@@ -2647,13 +2779,22 @@ class ClipDockEngine(private val context: Context) {
     }
 
     private fun markJobFailed(job: JSONObject, message: String) {
-        val (kind, plain) = classifyError(message)
+        val plat = job.optClean("platform")
+        val (kind, plain) = classifyError(message, plat)
         job.put("status", "failed")
             .put("stage_label", "Failed")
             .put("error_kind", kind)
             .put("error", plain)
             .put("speed_text", "")
             .put("eta_seconds", JSONObject.NULL)
+        diagnostics.record(
+            category = "download",
+            event = "failed",
+            platform = plat,
+            status = "error",
+            detail = plain,
+            extra = JSONObject().put("error_kind", kind).put("mode", job.optClean("mode"))
+        )
         emitJob(job)
         clearNotification(job.optString("job_id"))
     }
