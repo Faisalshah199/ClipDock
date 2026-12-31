@@ -145,6 +145,15 @@
             <button id="openTgSettingsBtn" type="button" class="btn btn-secondary btn-xs">Telegram Login</button>
           </div>
 
+          <!-- Context option shown when an Instagram profile link is detected -->
+          <div id="igDpModeRow" class="ig-dp-mode-row hidden" role="group" aria-label="Instagram profile picture mode">
+            <span class="ig-dp-label">Profile Picture:</span>
+            <div class="ig-dp-pills">
+              <button type="button" class="ig-dp-pill active" data-ig-dp-mode="current">Current DP (HD)</button>
+              <button type="button" class="ig-dp-pill" data-ig-dp-mode="both">Current + Older DP</button>
+            </div>
+          </div>
+
           <!-- Instant Quick-Save Presets (Green Hole-style effortless 1-tap control) -->
           <div class="quick-preset-row" role="group" aria-label="Quick download preset">
             <button type="button" class="preset-chip" data-quick-preset="mp4_480">480p Fast</button>
@@ -769,7 +778,7 @@
     <div class="player-dialog settings-dialog">
       <div class="player-header">
         <div class="player-title-wrap">
-          <span class="tag tag-solid mono">v3.2.6</span>
+          <span class="tag tag-solid mono">v3.2.7</span>
           <h3 id="settingsTitle" class="player-title">Settings &amp; Connections</h3>
         </div>
         <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">&times;</button>
@@ -862,7 +871,7 @@
               <h4 id="updateSectionHeading" class="settings-heading">App Updates (GitHub Releases)</h4>
               <p class="settings-sub">Verify SHA-256 &amp; signing certificate and install official ClipDock APK releases directly in-app.</p>
             </div>
-            <span id="appVerLabel" class="tag mono">v3.2.6</span>
+            <span id="appVerLabel" class="tag mono">v3.2.7</span>
           </div>
 
           <div class="settings-form-grid">

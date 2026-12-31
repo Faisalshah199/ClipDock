@@ -15,6 +15,7 @@
     theme: localStorage.getItem("clipdock_theme") || "light",
     soundEnabled: localStorage.getItem("clipdock_sound") !== "false",
     quickPreset: localStorage.getItem("clipdock_quick_preset") || "mp4_720",
+    igDpMode: localStorage.getItem("clipdock_ig_dp_mode") || "current",
     inspected: null,
     probedFile: null,
     pendingUpdate: null,
@@ -111,6 +112,7 @@
     telegramHintRow: $("telegramHintRow"),
     telegramHintText: $("telegramHintText"),
     openTgSettingsBtn: $("openTgSettingsBtn"),
+    igDpModeRow: $("igDpModeRow"),
 
     // Dedicated Telegram form
     telegramForm: $("telegramForm"),
@@ -380,6 +382,15 @@
     }
   }
 
+  function applyIgDpMode(mode) {
+    state.igDpMode = mode === "both" ? "both" : "current";
+    localStorage.setItem("clipdock_ig_dp_mode", state.igDpMode);
+    document.querySelectorAll("[data-ig-dp-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.igDpMode === state.igDpMode);
+    });
+    if (dom.urlInput) updatePlatformChip(dom.urlInput.value);
+  }
+
   function updatePlatformChip(url) {
     const cleaned = (url || "").trim();
     const info = detectClientPlatform(cleaned);
@@ -387,9 +398,14 @@
     dom.platformIcon.innerHTML = PLATFORM_ICONS[info.key] || PLATFORM_ICONS.generic;
     dom.platformLabel.textContent = info.label;
     dom.clearUrlBtn.classList.toggle("hidden", !cleaned);
+    if (dom.igDpModeRow) {
+      dom.igDpModeRow.classList.toggle("hidden", !info.isIgProfile);
+    }
     if (dom.quickSaveLabel) {
       if (info.isIgProfile) {
-        dom.quickSaveLabel.textContent = `Save @${info.igUser} HD Pic`;
+        dom.quickSaveLabel.textContent = state.igDpMode === "both"
+          ? `Save @${info.igUser} Current + Older`
+          : `Save @${info.igUser} Current DP`;
       } else {
         const cur = QUICK_PRESETS[state.quickPreset] || QUICK_PRESETS.mp4_720;
         dom.quickSaveLabel.textContent = cur.label;
@@ -647,6 +663,7 @@
         embed_thumbnail: true,
         platform_hint: plat.key,
         title_hint: deriveInitialTitle(url, plat),
+        ig_dp_mode: isIgProfile ? state.igDpMode : "current",
       };
       const res = await fetch("/api/download", {
         method: "POST",
@@ -658,7 +675,7 @@
       upsertJob(data);
       toast(
         isIgProfile
-          ? `Fetching @${plat.igUser} HD profile picture…`
+          ? (state.igDpMode === "both" ? `Fetching @${plat.igUser} Current + Older DP…` : `Fetching @${plat.igUser} Current HD DP…`)
           : (isDirectFile ? "16× File download started" : `Turbo download started (${preset.container.toUpperCase()})`),
         "ok"
       );
@@ -1356,6 +1373,7 @@
       thumbnail_hint: meta.thumbnail,
       platform_hint: meta.platform,
       duration_hint: meta.duration,
+      ig_dp_mode: meta.is_profile_pic ? state.igDpMode : "current",
     };
 
     dom.startDownloadBtn.disabled = true;
@@ -2378,7 +2396,7 @@
         }
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.6"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.7"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");
@@ -2616,6 +2634,10 @@
     document.querySelectorAll("[data-quick-preset]").forEach((chip) => {
       chip.addEventListener("click", () => applyQuickPreset(chip.dataset.quickPreset));
     });
+    document.querySelectorAll("[data-ig-dp-mode]").forEach((pill) => {
+      pill.addEventListener("click", () => applyIgDpMode(pill.dataset.igDpMode));
+    });
+    applyIgDpMode(state.igDpMode);
     if (dom.quickSaveBtn) {
       dom.quickSaveBtn.addEventListener("click", quickSaveNow);
     }

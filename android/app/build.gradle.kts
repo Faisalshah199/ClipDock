@@ -21,8 +21,8 @@ android {
         applicationId = "com.clipdock.studio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "3.2.6"
+        versionCode = 13
+        versionName = "3.2.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

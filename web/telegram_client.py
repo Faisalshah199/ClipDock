@@ -371,7 +371,7 @@ class TelegramSessionManager:
         asyncio.set_event_loop(self._loop)
         self._connect_lock = asyncio.Lock()
         self._dialogs_lock = asyncio.Lock()
-        self._dl_sem = asyncio.Semaphore(2)
+        self._dl_sem = asyncio.Semaphore(3)
         self._loop_ready.set()
         self._loop.run_forever()
 
@@ -542,7 +542,7 @@ class TelegramSessionManager:
                     receive_updates=False,
                     device_model="ClipDock Studio",
                     system_version="Android",
-                    app_version="3.2.6",
+                    app_version="3.2.7",
                     connection_retries=5,
                     request_retries=5,
                     retry_delay=1,
@@ -1007,6 +1007,40 @@ class TelegramSessionManager:
         # Otherwise use fast zero-login public embed for public channels
         return inspect_public_embed(url)
 
+    async def _open_dedicated_dc_sender(self, client: Any, dc_id: int) -> Any:
+        """Open a fresh independent TCP MTProtoSender to dc_id so simultaneous downloads never starve each other."""
+        from telethon.network import MTProtoSender
+        from telethon.tl import functions
+        from telethon.tl.alltlobjects import LAYER
+
+        if dc_id != client.session.dc_id:
+            return await asyncio.wait_for(client._create_exported_sender(dc_id), timeout=15)
+
+        # Same-DC dedicated TCP socket reusing the existing session auth_key (like official Telegram Desktop!)
+        dc = await client._get_dc(dc_id)
+        sender = MTProtoSender(client.session.auth_key, loggers=client._log)
+        try:
+            await asyncio.wait_for(
+                sender.connect(client._connection(
+                    dc.ip_address,
+                    dc.port,
+                    dc.id,
+                    loggers=client._log,
+                    proxy=client._proxy,
+                    local_addr=client._local_addr,
+                )),
+                timeout=12,
+            )
+            init_req = functions.InvokeWithLayerRequest(LAYER, client._init_request)
+            await asyncio.wait_for(client._call(sender, init_req), timeout=12)
+            return sender
+        except Exception:
+            try:
+                await sender.disconnect()
+            except Exception:
+                pass
+            raise
+
     async def _fast_parallel_document_download(
         self,
         client: Any,
@@ -1015,7 +1049,7 @@ class TelegramSessionManager:
         on_progress: Optional[Callable[[float, float, int, int, Optional[int]], None]],
         is_cancelled: Optional[Callable[[], bool]],
     ) -> bool:
-        """Byte-verified 3-worker pipelined 512 KB MTProto downloader (single borrowed sender, zero sparse holes)."""
+        """Byte-verified multi-socket MTProto downloader (dedicated TCP sockets per job, zero starvation & zero sparse holes)."""
         doc = getattr(msg, "document", None)
         if not doc:
             return False
@@ -1034,24 +1068,36 @@ class TelegramSessionManager:
             thumb_size="",
         )
         dc_id = int(getattr(doc, "dc_id", 0) or client.session.dc_id)
-        num_workers = 3 if total >= 4 * 1024 * 1024 else 2
 
         offsets = list(range(0, total, chunk_size))
         queue: asyncio.Queue[int] = asyncio.Queue()
         for off in offsets:
             queue.put_nowait(off)
 
-        # Borrow AT MOST 1 exported sender per download (Telethon shares 1 sender per dc_id).
-        borrowed_sender = None
-        try:
-            if dc_id != client.session.dc_id:
-                sender = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=15)
-                borrowed_sender = sender
-            else:
-                sender = client._sender
-        except Exception:
-            return False
+        # Open 2 independent dedicated TCP sockets for >= 8 MB files (4 concurrent pipelined workers = 2x speed!),
+        # or 1 dedicated socket for 1-8 MB files — completely isolated from other simultaneous downloads!
+        target_sockets = 2 if total >= 8 * 1024 * 1024 else 1
+        dedicated_senders: list[Any] = []
+        borrowed_fallback: Any = None
+        for _ in range(target_sockets):
+            try:
+                s = await self._open_dedicated_dc_sender(client, dc_id)
+                dedicated_senders.append(s)
+            except Exception:
+                break
 
+        senders: list[Any] = list(dedicated_senders)
+        if not senders:
+            try:
+                if dc_id != client.session.dc_id:
+                    borrowed_fallback = await asyncio.wait_for(client._borrow_exported_sender(dc_id), timeout=15)
+                    senders.append(borrowed_fallback)
+                else:
+                    senders.append(client._sender)
+            except Exception:
+                return False
+
+        num_workers = len(senders) * 2
         done_bytes = 0
         chunks_ok = 0
         t0 = time.monotonic()
@@ -1061,8 +1107,9 @@ class TelegramSessionManager:
 
         fh = open(dest, "wb")
         try:
-            async def _worker() -> None:
+            async def _worker(wid: int) -> None:
                 nonlocal done_bytes, chunks_ok, last_emit
+                sender = senders[wid % len(senders)]
                 while not queue.empty() and not first_err:
                     if is_cancelled and is_cancelled():
                         first_err.append(RuntimeError("Cancelled"))
@@ -1104,14 +1151,19 @@ class TelegramSessionManager:
                         first_err.append(exc)
                         return
 
-            tasks = [asyncio.create_task(_worker()) for _ in range(num_workers)]
+            tasks = [asyncio.create_task(_worker(i)) for i in range(num_workers)]
             await asyncio.gather(*tasks)
             fh.flush()
         finally:
             fh.close()
-            if borrowed_sender is not None:
+            for s in dedicated_senders:
                 try:
-                    await client._return_exported_sender(borrowed_sender)
+                    await s.disconnect()
+                except Exception:
+                    pass
+            if borrowed_fallback is not None:
+                try:
+                    await client._return_exported_sender(borrowed_fallback)
                 except Exception:
                     pass
 
@@ -1182,7 +1234,7 @@ class TelegramSessionManager:
 
         async def _dl():
             if self._dl_sem is None:
-                self._dl_sem = asyncio.Semaphore(2)
+                self._dl_sem = asyncio.Semaphore(3)
             if self._dl_sem.locked() and on_stage:
                 on_stage("Queued for Telegram slot…")
             async with self._dl_sem:
@@ -1195,12 +1247,12 @@ class TelegramSessionManager:
                 safe_ext = re.sub(r"[^a-zA-Z0-9]", "", meta.get("ext") or "bin") or "bin"
                 dest = work_dir / f"source.{safe_ext}"
 
-                # Fast byte-verified 3-worker pipelined MTProto path for files >= 1 MB
+                # Fast byte-verified multi-socket MTProto path for files >= 1 MB
                 used_mode = ""
                 try:
                     fast_ok = await self._fast_parallel_document_download(client, msg, dest, on_progress, is_cancelled)
                     if fast_ok:
-                        used_mode = f"mtproto-parallel-3x ({telegram_crypto_backend()})"
+                        used_mode = f"mtproto-multisocket ({telegram_crypto_backend()})"
                 except RuntimeError as cancel_exc:
                     if "Cancelled" in str(cancel_exc):
                         raise

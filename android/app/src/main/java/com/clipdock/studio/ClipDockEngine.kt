@@ -101,7 +101,10 @@ class ClipDockEngine(private val context: Context) {
     private val warmWorker = WarmPythonWorker(context.applicationContext)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val semaphore = Semaphore(3)
+    // Independent concurrency pools so Telegram transfers never block YouTube/Social/Direct Files!
+    private val socialSemaphore = Semaphore(4)
+    private val telegramSemaphore = Semaphore(3)
+    private val directFileSemaphore = Semaphore(3)
 
     @Volatile
     var engineReady: Boolean = false
@@ -1453,7 +1456,7 @@ class ClipDockEngine(private val context: Context) {
     // Native 16x Direct File Download Manager (Zero Python, Pause/Resume!)
     // ------------------------------------------------------------------
     private suspend fun runDirectFileJob(jobId: String) {
-        semaphore.withPermit {
+        directFileSemaphore.withPermit {
             val job = jobs[jobId] ?: return@withPermit
             val req = jobRequests[jobId] ?: return@withPermit
             if (cancelFlags[jobId] == true || pauseFlags[jobId] == true) return@withPermit
@@ -1826,7 +1829,8 @@ class ClipDockEngine(private val context: Context) {
     // Social Media & Telegram Two-Stage Job Execution (Warm Python Worker!)
     // ------------------------------------------------------------------
     private suspend fun runJob(jobId: String) {
-        semaphore.withPermit {
+        val jobSem = if (jobs[jobId]?.optClean("platform") == "telegram") telegramSemaphore else socialSemaphore
+        jobSem.withPermit {
             val job = jobs[jobId] ?: return@withPermit
             val req = jobRequests[jobId] ?: return@withPermit
             if (cancelFlags[jobId] == true) return@withPermit
@@ -1889,6 +1893,7 @@ class ClipDockEngine(private val context: Context) {
                         .put("platform", platformKey)
                         .put("duration_hint", durationHint)
                         .put("use_aria2c", useTurboAria2c)
+                        .put("ig_dp_mode", req.optClean("ig_dp_mode", "current"))
                     if (subLang != null && mode == "video") rpcPayload.put("sub_lang", subLang)
                     if (appliedRemoteTrim && trimStart != null) rpcPayload.put("trim_start", trimStart)
                     if (appliedRemoteTrim && trimEnd != null) rpcPayload.put("trim_end", trimEnd)
@@ -2081,12 +2086,67 @@ class ClipDockEngine(private val context: Context) {
 
                     val displayTitle = job.optClean("title").takeIf { !isPlaceholderTitle(it) } ?: finalName
                     val doneTime = System.currentTimeMillis() / 1000.0
+
+                    // Handle optional extra files (e.g. Instagram Current + Older DP returning both distinct avatars)
+                    var savedExtras = 0
+                    val extraArr = workerResult?.optJSONArray("extra_files")
+                    if (extraArr != null && extraArr.length() > 0) {
+                        for (ei in 0 until extraArr.length()) {
+                            val exObj = extraArr.optJSONObject(ei) ?: continue
+                            val exSrcPath = exObj.optClean("src_path")
+                            if (exSrcPath.isEmpty()) continue
+                            val exSrc = File(exSrcPath)
+                            if (!exSrc.isFile || exSrc.length() <= 0L) continue
+                            val exOrigName = sanitizeFullFilename(exObj.optClean("filename").ifEmpty { exSrc.name })
+                            val exExt = exOrigName.substringAfterLast('.', exSrc.extension.ifEmpty { "jpg" }).lowercase()
+                            val exStem = sanitizeFilename(exOrigName.substringBeforeLast('.', exOrigName))
+                            val exFinalName = uniqueFilename(exStem, exExt)
+                            val exFinalFile = File(downloadsDir, exFinalName)
+                            if (!exSrc.renameTo(exFinalFile)) {
+                                exSrc.copyTo(exFinalFile, overwrite = true)
+                            }
+                            exportToPublicDownloads(exFinalFile, exExt)
+                            val exThumb: String? = if (exExt in listOf("jpg", "jpeg", "png", "webp")) {
+                                try {
+                                    val t = File(thumbsDir, "${jobId}_extra_${ei}.$exExt")
+                                    exFinalFile.copyTo(t, overwrite = true)
+                                    "/api/thumbs/${t.name}"
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else null
+                            val exTitle = exObj.optClean("title").ifEmpty { exFinalName }
+                            val exBadge = exObj.optClean("quality_badge").ifEmpty { exExt.uppercase() }
+                            val exItem = JSONObject()
+                                .put("id", "${jobId}_e${ei}")
+                                .put("title", exTitle)
+                                .put("filename", exFinalName)
+                                .put("media_type", "file")
+                                .put("ext", exExt)
+                                .put("filesize", exFinalFile.length())
+                                .put("duration", JSONObject.NULL)
+                                .put("platform", job.optClean("platform", "file"))
+                                .put("platform_label", job.optClean("platform_label", "Direct File"))
+                                .put("source_url", url)
+                                .put("thumbnail_url", exThumb ?: JSONObject.NULL)
+                                .put("created_at", doneTime - 0.01 * (ei + 1))
+                                .put("quality", exBadge)
+                                .put("trim_range", JSONObject.NULL)
+                            library.add(0, exItem)
+                            savedExtras += 1
+                        }
+                    }
+
+                    val doneStage = workerResult?.optClean("stage_note").orEmpty().ifEmpty {
+                        if (savedExtras > 0) "Saved ${1 + savedExtras} photos to Downloads/ClipDock"
+                        else "Saved to Downloads/ClipDock"
+                    }
                     job.put("status", "completed")
                         .put("progress", 100.0)
                         .put("title", displayTitle)
                         .put("mode", "file")
                         .put("container", ext)
-                        .put("stage_label", "Saved to Downloads/ClipDock")
+                        .put("stage_label", doneStage)
                         .put("completed_at", doneTime)
                         .put("filename", finalName)
                         .put("filesize", finalFile.length())
@@ -2094,7 +2154,7 @@ class ClipDockEngine(private val context: Context) {
                         .put("eta_seconds", 0)
                     if (assetThumb != null) job.put("thumbnail", assetThumb)
                     emitJob(job)
-                    updateNotification(jobId, displayTitle, 100, "Saved to Downloads/ClipDock", finished = true)
+                    updateNotification(jobId, displayTitle, 100, doneStage, finished = true)
 
                     val libItem = JSONObject()
                         .put("id", jobId)
@@ -2109,7 +2169,7 @@ class ClipDockEngine(private val context: Context) {
                         .put("source_url", url)
                         .put("thumbnail_url", assetThumb ?: JSONObject.NULL)
                         .put("created_at", doneTime)
-                        .put("quality", ext.uppercase())
+                        .put("quality", workerResult?.optClean("quality_badge").orEmpty().ifEmpty { ext.uppercase() })
                         .put("trim_range", JSONObject.NULL)
                     library.add(0, libItem)
                     saveLibrary()

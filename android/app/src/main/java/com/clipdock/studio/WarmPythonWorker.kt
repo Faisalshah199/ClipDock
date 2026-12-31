@@ -28,7 +28,7 @@ class WarmPythonWorker(private val context: Context) {
 
     companion object {
         private const val TAG = "WarmPythonWorker"
-        private const val WORKER_ASSET_STAMP = "3.2.6"
+        private const val WORKER_ASSET_STAMP = "3.2.7"
     }
 
     private data class PendingCall(
