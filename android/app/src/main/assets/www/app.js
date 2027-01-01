@@ -2396,7 +2396,7 @@
         }
         toast(`New ClipDock v${data.latest_version} available!`, "ok");
       } else {
-        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "3.2.7"} is up to date.`;
+        dom.appUpdateMsg.textContent = data.message || `ClipDock v${data.current_version || "4.0"} is up to date.`;
       }
     } catch (err) {
       dom.appUpdateResult.classList.remove("hidden");

@@ -577,8 +577,17 @@ def _unescape_ig_url(raw: str) -> str:
     return s
 
 
+def _is_real_ig_avatar_url(cand: str) -> bool:
+    if not cand or not cand.startswith("http"):
+        return False
+    low = cand.lower()
+    if "static.cdninstagram.com" in low or "rsrc.php" in low:
+        return False
+    return "cdninstagram.com" in low and ("t51." in low or "fbcdn.net" in low or "/v/" in low)
+
+
 def _fetch_ig_live_avatar(username: str) -> tuple[str, str, str, bool, bool, Optional[int], Optional[str]]:
-    """Fetch the CURRENT live Instagram profile picture via single clean HTML GET (fallback JSON API)."""
+    """Fetch the CURRENT live Instagram profile picture (SSR social-preview cascade first, then HD API upgrade)."""
     pic_url = ""
     full_name = ""
     bio = ""
@@ -587,39 +596,54 @@ def _fetch_ig_live_avatar(username: str) -> tuple[str, str, str, bool, bool, Opt
     followers = None
     last_err: Optional[str] = None
 
-    # 1a) Single clean public Instagram HTML page (residential mobile IPs return live Current DP without API spam)
-    try:
-        req = urllib.request.Request(
-            f"https://www.instagram.com/{urllib.parse.quote(username)}/",
-            headers={
-                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=9) as resp:
-            body = resp.read().decode("utf-8", "replace")
-        for pat in (
-            r'"profile_pic_url_hd"\s*:\s*"([^"]+)"',
-            r'"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"',
-            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
-        ):
-            m = re.search(pat, body)
-            if m:
-                cand = _unescape_ig_url(m.group(1))
-                if cand.startswith("http") and "static.cdninstagram.com" not in cand:
-                    pic_url = cand
-                    break
-        if not full_name:
-            mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', body)
-            if mt:
-                og_t = _html.unescape(mt.group(1))
-                full_name = og_t.split("(")[0].strip()
-    except Exception as exc:
-        last_err = str(exc)
+    # 1a) Instagram SSR OpenGraph social-preview cascade FIRST (avoids unauthenticated API 401/429 taint
+    # and returns the REAL CURRENT live Instagram DP even when mobile Chrome gets redirected to login!)
+    ssr_uas = (
+        "TelegramBot (like TwitterBot)",
+        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+    )
+    for ua in ssr_uas:
+        try:
+            req = urllib.request.Request(
+                f"https://www.instagram.com/{urllib.parse.quote(username)}/",
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                final_url = resp.geturl() or ""
+                if "/accounts/login" in final_url:
+                    last_err = "Instagram redirected to login"
+                    continue
+                body = resp.read().decode("utf-8", "replace")
+            for pat in (
+                r'"profile_pic_url_hd"\s*:\s*"([^"]+)"',
+                r'"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"',
+                r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            ):
+                m = re.search(pat, body)
+                if m:
+                    cand = _unescape_ig_url(m.group(1))
+                    if _is_real_ig_avatar_url(cand):
+                        pic_url = cand
+                        break
+            if pic_url:
+                if not full_name:
+                    mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', body)
+                    if mt:
+                        og_t = _html.unescape(mt.group(1))
+                        cand_name = og_t.split("(")[0].strip()
+                        if cand_name and "login" not in cand_name.lower():
+                            full_name = cand_name
+                break
+        except Exception as exc:
+            last_err = str(exc)
 
-    # 1b) Instagram web_profile_info JSON API (only if HTML returned no avatar)
+    # 1b) Fallback to Instagram web_profile_info JSON API only if 1a missed (avoids burning IP rate-limit bucket)
     if not pic_url:
         try:
             req = urllib.request.Request(
@@ -632,17 +656,47 @@ def _fetch_ig_live_avatar(username: str) -> tuple[str, str, str, bool, bool, Opt
                     "Referer": f"https://www.instagram.com/{username}/",
                 },
             )
-            with urllib.request.urlopen(req, timeout=9) as resp:
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
             u = (data.get("data") or {}).get("user") or {}
             cand_pic = _unescape_ig_url(u.get("profile_pic_url_hd") or u.get("profile_pic_url") or "")
-            if cand_pic.startswith("http") and "static.cdninstagram.com" not in cand_pic:
+            if _is_real_ig_avatar_url(cand_pic):
                 pic_url = cand_pic
-                full_name = str(u.get("full_name") or "").strip()
+                full_name = str(u.get("full_name") or "").strip() or full_name
                 bio = str(u.get("biography") or "").strip()
                 is_private = bool(u.get("is_private", False))
                 is_verified = bool(u.get("is_verified", False))
                 followers = (u.get("edge_followed_by") or {}).get("count")
+        except Exception as exc:
+            if not pic_url:
+                last_err = str(exc)
+
+    # 1c) Standard Mobile Chrome HTML fallback (only if 1a and 1b did not return a live avatar)
+    if not pic_url:
+        try:
+            req = urllib.request.Request(
+                f"https://www.instagram.com/{urllib.parse.quote(username)}/",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if "/accounts/login" not in (resp.geturl() or ""):
+                    body = resp.read().decode("utf-8", "replace")
+                    for pat in (
+                        r'"profile_pic_url_hd"\s*:\s*"([^"]+)"',
+                        r'"hd_profile_pic_url_info"\s*:\s*\{\s*"url"\s*:\s*"([^"]+)"',
+                        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+                        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+                    ):
+                        m = re.search(pat, body)
+                        if m:
+                            cand = _unescape_ig_url(m.group(1))
+                            if _is_real_ig_avatar_url(cand):
+                                pic_url = cand
+                                break
         except Exception as exc:
             last_err = str(exc)
 
@@ -673,7 +727,7 @@ def _fetch_threads_avatar(username: str) -> tuple[str, str, Optional[str]]:
             m = re.search(pat, th_body)
             if m:
                 cand = _unescape_ig_url(m.group(1))
-                if cand.startswith("http") and "cdninstagram.com" in cand and "static.cdninstagram.com" not in cand:
+                if _is_real_ig_avatar_url(cand):
                     pic_url = cand
                     break
         mt = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', th_body)
@@ -855,7 +909,7 @@ def _download_instagram_profile(
     ig_dp_mode: str = "current",
 ) -> dict[str, Any]:
     want_both = (ig_dp_mode or "current").strip().lower() == "both"
-    stage_init = "Fetching Current + Older DP…" if want_both else "Fetching Instagram Current HD DP…"
+    stage_init = "Fetching Current + Older DP…" if want_both else "Fetching Instagram Current DP…"
     emit({"req_id": req_id, "type": "progress", "progress": 5.0, "stage_label": stage_init})
     meta = _inspect_instagram_profile(url, include_older=want_both)
     pic_url = meta["pic_url"]
@@ -869,7 +923,7 @@ def _download_instagram_profile(
         "duration": 0.0,
     })
 
-    primary_label = "Saving Current HD DP" if meta.get("pic_source") == "instagram" else "Saving HD Profile Picture"
+    primary_label = "Saving Current Instagram DP" if meta.get("pic_source") == "instagram" else "Saving Threads Avatar"
     dest, ext, primary_hash = _download_ig_image_file(
         pic_url, work_dir / "source_current", req_id, job_id, primary_label, emit_progress=True
     )
@@ -900,18 +954,18 @@ def _download_instagram_profile(
         primary_fname = f"instagram_{username}_dp_current.{ext}"
         quality_badge = "CURRENT DP"
         stage_note = "Saved Current + Older DP (2 photos) to Downloads/ClipDock"
-    elif want_both and meta.get("pic_source") == "threads":
+    elif meta.get("pic_source") == "threads":
         primary_fname = f"instagram_{username}_dp_alternate.{ext}"
         quality_badge = "ALT DP"
-        stage_note = "Saved Threads avatar (IG live rate-limited on this IP)"
+        stage_note = "Saved Threads avatar (IG live blocked on this IP)"
     elif want_both:
         primary_fname = f"instagram_{username}_dp_current.{ext}"
         quality_badge = "CURRENT DP"
         stage_note = "Saved Current DP (no different older avatar found)"
     else:
-        primary_fname = f"instagram_{username}_dp.{ext}"
-        quality_badge = "HD DP"
-        stage_note = ""
+        primary_fname = f"instagram_{username}_dp_current.{ext}"
+        quality_badge = "CURRENT DP"
+        stage_note = "Saved Current Instagram DP to Downloads/ClipDock"
 
     return {
         "src_path": str(dest),

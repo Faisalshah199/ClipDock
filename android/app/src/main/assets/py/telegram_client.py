@@ -542,7 +542,7 @@ class TelegramSessionManager:
                     receive_updates=False,
                     device_model="ClipDock Studio",
                     system_version="Android",
-                    app_version="3.2.7",
+                    app_version="4.0",
                     connection_retries=5,
                     request_retries=5,
                     retry_delay=1,
